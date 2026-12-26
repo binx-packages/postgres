@@ -1301,7 +1301,7 @@ type Block {
   }
 
   @inline
-  fn int_now(self, spot: Int) -> Int {
+  fn int_now(self, spot: Int, _column: Int) -> Int {
     let size = self.data.int32_be(spot - 4)
     if size == 8 {
       return self.data.int64_be(spot)
@@ -1311,13 +1311,13 @@ type Block {
 
   // One byte: t and f as text, 1 and 0 as binary.
   @inline
-  fn bool_now(self, spot: Int) -> Bool {
+  fn bool_now(self, spot: Int, _column: Int) -> Bool {
     let b = self.data.byte(spot)
     b == 116 or b == 1
   }
 
   @inline
-  fn float_now(self, spot: Int) -> Float {
+  fn float_now(self, spot: Int, _column: Int) -> Float {
     math.float_from_bits(self.data.int64_be(spot))
   }
 
