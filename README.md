@@ -9,11 +9,18 @@ binx add github.com/binx-packages/postgres
 ```
 import postgres
 
+type City {
+  name: String
+  population: Int
+}
+
 fn main() -> ! {
   let db = postgres.connect("postgres://binx:secret@localhost:5432/shop")
 
-  for row in db.query("select name, population from cities where province = $1", ["QC"]) {
-    print("{row.string("name") ?? "?"}: {row.int("population") ?? 0}")
+  let province = "QC"
+  let cities: List[City] = db.query("select name, population from cities where province = {province}")
+  for c in cities {
+    print("{c.name}: {c.population}")
   }
 
   db.close()
@@ -23,6 +30,7 @@ fn main() -> ! {
 What it does, in short:
 
 - **Every password login** PostgreSQL has (scram-sha-256, md5, password), and TLS with certificates always checked.
+- **Rows that fill your own types**, and SQL compared with your migrations [when it compiles](https://github.com/binx-lang/compiler/blob/main/docs/databases.md#sql-checked-when-it-compiles).
 - **Queries** whose values can't become SQL (no SQL injection), **transactions** that can't be left open, **prepared statements** with binary results.
 - **A pool** that many processes share, which replaces broken connections and never loses one.
 - **COPY** in and out for millions of rows, **LISTEN/NOTIFY**, **time limits** and **cancelling**.
@@ -75,6 +83,7 @@ Settings after the `?`:
 | `connect_timeout` | none | Seconds to wait for the connection, as in `libpq`. |
 | `timeout` | none | Milliseconds to wait for each answer; past it, the statement is cancelled. See [time limits](#time-limits-and-cancelling). |
 | `statement_timeout` | the server's | Milliseconds the server lets a statement run (PostgreSQL's own setting). |
+| `statement_cache` | `256` | How many queries a connection remembers: one that runs again isn't read and planned again by the server. `0` turns it off, which PgBouncer needs in its transaction mode, unless its `max_prepared_statements` is set (version 1.21 and later). |
 | `application_name` | none | The name the server shows for this connection, in `pg_stat_activity`. |
 | `target_session_attrs` | `any` | Which of several servers will do: `any`, `read-write`, `read-only`, `primary`, `standby` or `prefer-standby`. See [several servers](#several-servers-failover-and-standbys). |
 | `load_balance_hosts` | `disable` | `random`: try the servers in a random order, so connections spread over them. |
@@ -94,6 +103,17 @@ A setting the package doesn't know is refused, with the list of the ones it know
 
 ## Queries
 
+Say which type you want, and the rows fill it. The values go inside the SQL and are sent apart from it, so they can't become SQL:
+
+```
+let users: List[User] = db.query("select id, name, city from users where city = {city}")
+let user: User = db.one("select id, name, city from users where id = {id}")
+let count: Int = db.one("select count(*) from users")
+db.exec("update users set name = {name} where id = {id}")
+```
+
+A column that can be NULL goes in a field with a `?`; a NULL anywhere else is a failure that names the column. [Databases](https://github.com/binx-lang/compiler/blob/main/docs/databases.md) has every rule. Below, the same functions with rows and values handled by hand.
+
 | Function | Gives |
 |---|---|
 | `db.query(sql, values) -> List[postgres.Row]!` | The rows of one statement. |
@@ -101,7 +121,7 @@ A setting the package doesn't know is refused, with the list of the ones it know
 | `db.exec(sql, values) -> Int!` | How many rows one statement inserted, updated or deleted. |
 | `db.run(sql) -> Int!` | Runs SQL without values: one statement, or several separated by `;` (migrations). How many rows the last one changed. |
 
-**Values** go in a list, matched to `$1`, `$2`... in the SQL. They're text, like PHP's PDO: write numbers as `"{n}"`, and `none` for NULL. PostgreSQL converts them to the column's type, and refuses what doesn't fit (`invalid input syntax for type integer: "abc"`).
+**Values** can also go in a list, matched to `$1`, `$2`... in the SQL. They're text, like PHP's PDO: write numbers as `"{n}"`, and `none` for NULL. PostgreSQL converts them to the column's type, and refuses what doesn't fit (`invalid input syntax for type integer: "abc"`).
 
 ```
 db.exec("insert into users (name, age, city) values ($1, $2, $3)", ["Ana", "{age}", none])
@@ -150,7 +170,7 @@ db.transaction(fn(tx) -> ! {
 
 ## Prepared statements
 
-`db.prepare(sql)` prepares a statement once on the server, to run many times with different values. It's faster for a statement that runs often, and its results come in binary where the package reads that type's binary form (numbers, booleans, `bytea`, `uuid`, dates and timestamps). Rows read the same either way.
+`db.prepare(sql)` prepares a statement once on the server, to run many times with different values. `query`, `one` and `exec` already do this by themselves for a statement that repeats (see `statement_cache`); by hand, it saves a little more. Its results come in binary where the package reads that type's binary form (numbers, booleans, `bytea`, `uuid`, dates and timestamps). Rows read the same either way.
 
 ```
 let find = db.prepare("select name from users where id = $1")
