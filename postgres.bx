@@ -1285,7 +1285,7 @@ type Block {
   }
 
   // How every value of a column can be read, NULL apart: 1 with int_now, 2
-  // with bool_now, 3 with float_now; 0 for no such way.
+  // with bool_now, 4 with float_now; 0 for no such way.
   fn direct(self, column: Int) -> Int {
     let t = self.cols.kind(column)
     if t == 16 {
@@ -1297,7 +1297,7 @@ type Block {
     if t == 20 or t == 21 or t == 23 {
       return 1
     }
-    t == 701 ? 3 : 0
+    t == 701 ? 4 : 0
   }
 
   @inline
