@@ -1,0 +1,249 @@
+/*
+  Rows that fill a type, and values written inside the SQL, against the
+  real server (./test.sh).
+*/
+
+import postgres
+import time
+
+let URL = "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable"
+
+type Address {
+  street: String
+  city: String
+}
+
+type Customer {
+  id: Int
+  name: String
+  city: String?
+  balance: Decimal
+  rate: Float
+  active: Bool
+  joined: time.Time
+  photo: Bytes?
+  tags: List[String]
+  scores: List[Int]
+  home: Address?
+  level: Int = 7
+}
+
+type Named {
+  name: String
+}
+
+private fn table(db: postgres.Conn) -> ! {
+  let _ = db.run("""
+    create temp table customers (id bigserial primary key, name text not null, city text,
+      balance numeric(12, 2), rate float8, active boolean, joined timestamptz, photo bytea,
+      tags text[], scores int[], home jsonb, visits timestamptz[], flags boolean[], born date)
+    """)
+}
+
+private fn ana(db: postgres.Conn) -> ! {
+  let name = "Ana"
+  let city: String? = "Montréal"
+  let balance = 12.50.to_decimal() ?? 0
+  let joined = time.date_time(2026, 12, 26, 10, 30, 0)
+  let photo = "a\0b".to_bytes()
+  let tags = ["admin", "says \"hi\"", "a,b"]
+  let scores = [3, -1]
+  let home = Address("Rue Rachel", "Montréal")
+  let n = db.exec("insert into customers (name, city, balance, rate, active, joined, photo, tags, scores, home) values ({name}, {city}, {balance}, {2.5}, {true}, {joined}, {photo}, {tags}, {scores}, {home})")
+  assert_eq(n, 1)
+}
+
+fn test_rows_fill_a_type() -> ! {
+  let db = postgres.connect(URL)
+  table(db)
+  ana(db)
+  let all: List[Customer] = db.query("select * from customers")
+  let c = all[0]
+  assert_eq(c.name, "Ana")
+  assert_eq(c.city ?? "", "Montréal")
+  assert_eq("{c.balance}", "12.50")
+  assert_eq(c.rate, 2.5)
+  assert(c.active)
+  assert_eq(c.joined.iso(), "2026-12-26T10:30:00Z")
+  assert_eq((c.photo ?? "".to_bytes()).hex(), "610062")
+  assert_eq(c.tags, ["admin", "says \"hi\"", "a,b"])
+  assert_eq(c.scores, [3, -1])
+  match c.home {
+    some(h) -> assert_eq(h, Address("Rue Rachel", "Montréal"))
+    none -> assert(false)
+  }
+  assert_eq(c.level, 7)
+
+  // A prepared statement's rows come in binary.
+  let find = db.prepare("select * from customers where id = $1")
+  let again: List[Customer] = find.fetch(["{c.id}"])
+  assert_eq(again, all)
+  db.close()
+}
+
+fn test_one_row() -> ! {
+  let db = postgres.connect(URL)
+  table(db)
+  ana(db)
+  let who = "Ana"
+  let found: Named = db.one("select name from customers where name = {who}")
+  assert_eq(found.name, "Ana")
+  let other: Named? = db.one("select name from customers where name = {"nobody"}")
+  match other {
+    some(_) -> assert(false)
+    none -> {}
+  }
+  let gone: Named = db.one("select name from customers where name = {"nobody"}") catch NotFound {
+    Named("not found")
+  }
+  assert_eq(gone.name, "not found")
+  let count: Int = db.one("select count(*) from customers")
+  assert_eq(count, 1)
+  let empty: String? = db.one("select null::text")
+  assert_eq(empty ?? "null", "null")
+  db.close()
+}
+
+fn test_lists_and_nothing() -> ! {
+  let db = postgres.connect(URL)
+  let ids = [2, 3, 9]
+  let none_of: List[Int] = []
+  let some_of: List[Int] = db.query("select n from generate_series(1, 5) n where n in ({ids}) and n not in ({none_of}) order by n")
+  assert_eq(some_of, [2, 3])
+  let nothing: List[Int] = db.query("select n from generate_series(1, 5) n where n in ({none_of})")
+  assert_eq(nothing, [])
+  let rest: List[Int] = db.query("select n from generate_series(1, 5) n where n not in ({ids})")
+  assert_eq(rest, [1, 4, 5])
+  let any_of: List[Int] = db.query("select n from generate_series(1, 5) n where n = any({ids})")
+  assert_eq(any_of, [2, 3])
+
+  // A filter that may be missing: the same variable twice is one value.
+  let city: String? = none
+  let all: List[String] = db.query("select c from (values ('Laval'), ('Gatineau')) t(c) where {city} is null or c = {city}")
+  assert_eq(all.len(), 2)
+  db.close()
+}
+
+fn test_a_value_is_never_sql() -> ! {
+  let db = postgres.connect(URL)
+  table(db)
+  let evil = "'); drop table customers; --"
+  assert_eq(db.exec("insert into customers (name) values ({evil})"), 1)
+  let back: String = db.one("select name from customers")
+  assert_eq(back, evil)
+  db.close()
+}
+
+fn test_arrays_of_every_kind() -> ! {
+  let db = postgres.connect(URL)
+  let moments: List[time.Time] = db.one("select array['2026-12-26 10:30:00+00'::timestamptz]")
+  assert_eq(moments[0].iso(), "2026-12-26T10:30:00Z")
+  let flags: List[Bool?] = db.one("select array[true, false, null]")
+  assert_eq(flags.len(), 3)
+  let prices: List[Decimal] = db.one("select array[1.50, 2]::numeric[]")
+  assert_eq("{prices[0]} {prices[1]}", "1.50 2")
+  let sent = [time.date(2026, 6, 24)]
+  let days: Int = db.one("select count(*) from unnest({sent}::timestamptz[])")
+  assert_eq(days, 1)
+  let ok = [true, false]
+  let yes: Int = db.one("select count(*) from unnest({ok}::boolean[]) b where b")
+  assert_eq(yes, 1)
+  db.close()
+}
+
+private fn why(e: Error) -> String {
+  e.message
+}
+
+fn test_what_cant_be_read_says_the_column() -> ! {
+  let db = postgres.connect(URL)
+  let none_there: Named = db.one("select null::text as name") catch e {
+    assert_eq(why(e), "postgres: column \"name\" is empty (NULL) in a row, and Named.name must have a value")
+    Named("")
+  }
+  assert_eq(none_there.name, "")
+  let missing: Named = db.one("select t.* from (select 1 as id, 2 as age) t") catch e {
+    assert_eq(why(e), "postgres: the query gives no column \"name\", which Named.name needs (it gives id, age)")
+    Named("")
+  }
+  assert_eq(missing.name, "")
+  let two: Int = db.one("select t.* from (select 1 as a, 2 as b) t") catch e {
+    assert_eq(why(e), "the query gives 2 columns, where one value was wanted")
+    0
+  }
+  assert_eq(two, 0)
+
+  // The value itself is never in the message.
+  let kinds = [
+    db.one("select 'secret'::text"), db.one("select true"), db.one("select 'a'::varchar"), db.one("select 'a'::char(1)"),
+    db.one("select '2026-12-26'::date"), db.one("select now()::timestamp"), db.one("select now()"), db.one("select 1.5"),
+    db.one("select gen_random_uuid()"), db.one("select '\{\}'::jsonb"), db.one("select '\{\}'::json"), db.one("select '1 day'::interval"),
+    db.one("select 1.5::real"), db.one("select 1.5::float8"), db.one("select 1::smallint"), db.one("select 1::int"), db.one("select 1::bigint"),
+  ]
+  var said: List[String] = []
+  for row in kinds {
+    row.refused(0, "x", "an Int") catch e {
+      said.push(e.message.replace("postgres: column ", "").replace(" that can't be read as an Int, for x", ""))
+    }
+  }
+  assert_eq(said.len(), 17)
+  assert(said.contains("\"int8\" holds a bigint"))
+  assert(said.contains("\"text\" holds text"))
+  assert(said.contains("\"interval\" holds a value"))
+  let number: Int = db.one("select 'secret'::text as n") catch e {
+    assert_eq(why(e), "postgres: column \"n\" holds text that can't be read as an Int, for the value")
+    0
+  }
+  assert_eq(number, 0)
+  let bad_flag: Bool = db.one("select 'perhaps'") catch e {
+    false
+  }
+  assert(not bad_flag)
+  let bad_bytes: Bytes = db.one("select 'text'") catch e {
+    "".to_bytes()
+  }
+  assert_eq(bad_bytes.len(), 0)
+  let forever: time.Time = db.one("select 'infinity'::timestamptz") catch e {
+    time.from_unix(0)
+  }
+  assert_eq(forever.unix(), 0)
+  let bad_json: List[Int] = db.one("select 'no'") catch e {
+    [0]
+  }
+  assert_eq(bad_json, [0])
+  let odd: List[time.Time] = db.one("select array['infinity'::timestamptz]") catch e {
+    []
+  }
+  assert_eq(odd.len(), 0)
+  db.close()
+}
+
+// Every column may be empty.
+type Blank {
+  a: String?
+  b: Int?
+  c: Float?
+  d: Decimal?
+  e: Bool?
+  f: Bytes?
+  g: time.Time?
+  h: List[Int]?
+}
+
+fn test_every_column_empty() -> ! {
+  let db = postgres.connect(URL)
+  let b: Blank = db.one("select null as a, null as b, null as c, null as d, null as e, null as f, null as g, null as h")
+  assert_eq(b, Blank(none, none, none, none, none, none, none, none))
+  db.close()
+}
+
+fn test_binary_numbers() -> ! {
+  let db = postgres.connect(URL)
+  let numbers = db.prepare("select n::smallint from generate_series(1, 2) n")
+  let small: List[Int] = numbers.fetch([])
+  assert_eq(small, [1, 2])
+  let more = db.prepare("select n::int from generate_series(1, 2) n")
+  let ints: List[Int] = more.fetch([])
+  assert_eq(ints, [1, 2])
+  db.close()
+}

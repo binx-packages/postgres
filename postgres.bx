@@ -39,6 +39,7 @@
 
 import base64
 import crypto
+import json
 import math
 import net
 import process
@@ -362,6 +363,8 @@ type Conn {
   // Runs one statement with its values ($1, $2, ...; none is NULL) and gives
   // its rows.
   @sql(sql)
+  @values(params, postgres)
+  @fills
   fn query(self, sql: String, params: List[String?]) -> List[Row]! {
     self.execute(sql, params)?.rows
   }
@@ -369,6 +372,8 @@ type Conn {
   // Runs one statement and gives its only row: NotFound when it gives none,
   // Conflict when it gives more than one.
   @sql(sql)
+  @values(params, postgres)
+  @fills
   fn one(self, sql: String, params: List[String?]) -> Row! {
     let rows = self.query(sql, params)
 
@@ -385,6 +390,7 @@ type Conn {
   // Runs one statement with its values and gives how many rows it changed
   // (inserted, updated or deleted).
   @sql(sql)
+  @values(params, postgres)
   fn exec(self, sql: String, params: List[String?]) -> Int! {
     self.execute(sql, params)?.affected
   }
@@ -1093,19 +1099,11 @@ type Row {
       none -> none
       some(v) -> {
         if self.formats[i] == 1 {
-          return moment(name, self.types[i], v)
+          return moment(self.types[i], v) ?? too_far(name, binary_text(self.types[i], v))
         }
 
         let s = v.to_string() ?? ""
-
-        // PostgreSQL ends a timestamptz with "+00", where time.parse wants
-        // "+00:00"; a date gets its midnight.
-        var iso = if s.ends_with("+00") { s + ":00" } else { s }
-        if iso.len() == 10 {
-          iso = iso + " 00:00:00"
-        }
-
-        time.parse(iso) catch bad { wrong_time(name, s) }
+        text_moment(s) ?? wrong_time(name, s)
       }
     }
   }
@@ -1117,6 +1115,108 @@ type Row {
       none -> none
       some(s) -> parse_array(name, s)
     }
+  }
+
+  // ---------------------------------------------- by place, to fill a type
+
+  // Where the column `name` is; -1 when the row has none.
+  fn place(self, name: String) -> Int {
+    self.index[name] ?? -1
+  }
+
+  fn is_null(self, i: Int) -> Bool {
+    match self.values[i] {
+      some(_) -> false
+      none -> true
+    }
+  }
+
+  // Column `i` as each type: none for NULL, and for a value that isn't one.
+  fn string_at(self, i: Int) -> String? {
+    self.text_at(i)
+  }
+
+  fn int_at(self, i: Int) -> Int? {
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        if self.formats[i] == 1 {
+          let t = self.types[i]
+          if t == 20 {
+            return v.int64_be(0)
+          }
+          if t == 23 {
+            return v.int32_be(0)
+          }
+          if t == 21 {
+            return v.int16_be(0)
+          }
+        }
+        (self.text_at(i) ?? "").to_int()
+      }
+    }
+  }
+
+  fn float_at(self, i: Int) -> Float? {
+    match self.text_at(i) {
+      none -> none
+      some(s) -> s.to_float()
+    }
+  }
+
+  fn decimal_at(self, i: Int) -> Decimal? {
+    match self.text_at(i) {
+      none -> none
+      some(s) -> s.to_decimal()
+    }
+  }
+
+  fn bool_at(self, i: Int) -> Bool? {
+    match self.text_at(i) {
+      none -> none
+      some(s) -> s == "t" or s == "f" ? s == "t" : none
+    }
+  }
+
+  fn bytes_at(self, i: Int) -> Bytes? {
+    match self.values[i] {
+      none -> none
+      some(v) -> if self.formats[i] == 1 { v } else { bytea_text(v.to_string() ?? "") }
+    }
+  }
+
+  fn time_at(self, i: Int) -> time.Time? {
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        if self.formats[i] == 1 and has([1082, 1114, 1184], self.types[i]) {
+          return moment(self.types[i], v)
+        }
+        text_moment(self.text_at(i) ?? "")
+      }
+    }
+  }
+
+  // JSON text, for a list, a Map or a type of yours: a json or jsonb
+  // column as it is, and an array as a JSON list.
+  fn json_at(self, i: Int) -> String? {
+    match self.text_at(i) {
+      none -> none
+      some(s) -> array_json(self.types[i], s)
+    }
+  }
+
+  // Why column `i` can't fill `field`. It doesn't say what the value is:
+  // messages end up in logs, and it could be a password.
+  fn refused(self, i: Int, field: String, want: String) -> ! {
+    if self.is_null(i) {
+      return Failed("postgres: column \"{self.names[i]}\" is empty (NULL) in a row, and {field} must have a value")
+    }
+    return Failed("postgres: column \"{self.names[i]}\" holds {type_name(self.types[i])} that can't be read as {want}, for {field}")
+  }
+
+  fn missing(self, name: String, field: String) -> ! {
+    return Failed("postgres: the query gives no column \"{name}\", which {field} needs (it gives {self.names.join(", ")})")
   }
 
   // The names of the row's columns, in order.
@@ -1161,6 +1261,7 @@ type Statement {
   formats: List[Int]
 
   // Runs the statement with these values, and gives its rows.
+  @fills
   fn fetch(self, params: List[String?]) -> List[Row]! {
     self.run_statement(params)?.rows
   }
@@ -2236,17 +2337,15 @@ private fn four(n: Int) -> String {
 
 // A binary date or timestamp as a time.Time, if it can hold it: a Time
 // counts nanoseconds since 1970 in an Int, so from the year 1677 to 2262.
-// (infinity, and years past those, stop the program with what it holds.)
-private fn moment(name: String, t: Int, v: Bytes) -> time.Time {
-  let shown = binary_text(t, v)
-
+// (None for infinity, and for years past those.)
+private fn moment(t: Int, v: Bytes) -> time.Time? {
   // Microseconds since 2000-01-01 UTC, which is 946684800 seconds after
   // 1970. A date counts days; bounded first, so it can't overflow.
   var us = 0
   if t == 1082 {
     let days = v.int32_be(0)
     if days > 95000 or days < -117000 {
-      let _ = wrong(name, shown, "a time BinX can hold (1677 to 2262)")
+      return none
     }
     us = days * 86400000000
   } else {
@@ -2254,10 +2353,99 @@ private fn moment(name: String, t: Int, v: Bytes) -> time.Time {
   }
 
   if us > 8276687236854775 or us < -10170056836854775 {
-    let _ = wrong(name, shown, "a time BinX can hold (1677 to 2262)")
+    return none
   }
 
   time.Time((us + 946684800000000) * 1000, 0, none)
+}
+
+// The same, from PostgreSQL's text. It ends a timestamptz with "+00", where
+// time.parse wants "+00:00"; a date gets its midnight.
+private fn text_moment(s: String) -> time.Time? {
+  var iso = if s.ends_with("+00") { s + ":00" } else { s }
+  if iso.len() == 10 {
+    iso = iso + " 00:00:00"
+  }
+  match time.parse(iso) {
+    ok(t) -> t
+    err(_) -> none
+  }
+}
+
+// A moment as PostgreSQL reads it, whatever the session's time zone.
+fn time_text(t: time.Time) -> String {
+  t.iso()
+}
+
+// The bytes that a bytea's text form says: \\x, then two hex digits each.
+private fn bytea_text(s: String) -> Bytes? {
+  if not s.starts_with("\\x") or s.len() % 2 != 0 {
+    return none
+  }
+  var out: List[Int] = []
+  var at = 2
+  while at < s.len() {
+    out.push(hex(s.byte(at)) * 16 + hex(s.byte(at + 1)))
+    at += 2
+  }
+  octets(out)
+}
+
+// A column's text as JSON: an array becomes a list, of numbers, booleans,
+// moments or texts; anything else is JSON already, or isn't.
+private fn array_json(t: Int, s: String) -> String {
+  if not s.starts_with("\{") or t == 114 or t == 3802 {
+    return s
+  }
+
+  // smallint, integer, bigint, real, double precision and numeric.
+  let number = has([1005, 1007, 1016, 1021, 1022, 1231], t)
+  let moments = has([1115, 1182, 1185], t)
+
+  var out: List[String] = []
+  for item in parse_array("", s) {
+    out.push(match item {
+      none -> "null"
+      some(v) -> {
+        if number {
+          v
+        } else if t == 1000 {
+          v == "t" ? "true" : "false"
+        } else if moments {
+          match text_moment(v) {
+            some(m) -> json.encode(m)
+            none -> json.encode(v)
+          }
+        } else {
+          json.encode(v)
+        }
+      }
+    })
+  }
+  "[{out.join(",")}]"
+}
+
+// What a type is called in a message.
+private fn type_name(t: Int) -> String {
+  match t {
+    16 -> "a boolean"
+    20 -> "a bigint"
+    21 -> "a smallint"
+    23 -> "an integer"
+    25 -> "text"
+    114 -> "json"
+    700 -> "a real"
+    701 -> "a double precision"
+    1042 -> "text"
+    1043 -> "text"
+    1082 -> "a date"
+    1114 -> "a timestamp"
+    1184 -> "a timestamptz"
+    1700 -> "a numeric"
+    2950 -> "a uuid"
+    3802 -> "jsonb"
+    _ -> "a value"
+  }
 }
 
 // An array's text form, in one dimension: {a,"b c",NULL}.
@@ -2317,6 +2505,10 @@ private fn wrong_float(name: String, v: String) -> Float {
 
 private fn wrong_decimal(name: String, v: String) -> Decimal {
   panic("postgres: column \"{name}\" holds \"{v}\", not a Decimal")
+}
+
+private fn too_far(name: String, v: String) -> time.Time {
+  panic("postgres: column \"{name}\" holds \"{v}\", not a time BinX can hold (1677 to 2262)")
 }
 
 private fn wrong_time(name: String, v: String) -> time.Time {
