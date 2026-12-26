@@ -1,0 +1,290 @@
+/*
+  Statements that repeat: what a connection remembers, and when it forgets
+  (./test.sh runs them against the real server).
+*/
+
+import postgres
+import time
+
+let AT = "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable"
+
+let KEPT = "select statement from pg_prepared_statements where name like 'binx_%' order by prepare_time, name"
+
+type Numbers {
+  small: Int
+  middle: Int
+  large: Int
+  half: Float
+  third: Float
+  yes: Bool
+}
+
+type Moments {
+  day: time.Time
+  plain: time.Time
+  zoned: time.Time
+}
+
+type Label {
+  id: String
+}
+
+// What the server keeps for this connection, without this question.
+private fn kept(db: postgres.Conn) -> List[String]! {
+  var out: List[String] = []
+  for row in db.query(KEPT, []) {
+    let s = row.string("statement") ?? ""
+    if s != KEPT {
+      out.push(s)
+    }
+  }
+  out
+}
+
+private fn code(r: List[postgres.Row]!) -> String {
+  match r {
+    ok(rows) -> "{rows.len()} rows"
+    err(e) -> e.fields["code"] ?? e.message
+  }
+}
+
+// ================================================================ kept
+
+fn test_a_statement_is_kept_from_its_second_run() -> ! {
+  let db = postgres.connect(AT)
+  assert_eq(kept(db), [])
+
+  let q = "select $1::int + 1 as n"
+  assert_eq(db.one(q, ["1"]).int("n") ?? -9, 2)
+  assert_eq(kept(db), [])
+  assert_eq(db.one(q, ["2"]).int("n") ?? -9, 3)
+  assert_eq(kept(db), [q])
+  assert_eq(db.one(q, ["3"]).int("n") ?? -9, 4)
+  assert_eq(db.query(q, [none])[0].int("n") ?? -9, -9)
+  assert_eq(kept(db), [q])
+
+  // One that gives no rows counts what it changed, kept or not.
+  let _ = db.run("create temp table marks (n int)")
+  for i in 0..3 {
+    assert_eq(db.exec("insert into marks values ($1), ($1)", ["{i}"]), 2)
+  }
+  assert_eq(db.exec("delete from marks where n < $1", ["2"]), 4)
+  assert_eq(kept(db).len(), 2)
+}
+
+fn test_the_kept_ones_can_be_turned_off() -> ! {
+  let db = postgres.connect(AT + "&statement_cache=0")
+  for i in 0..3 {
+    assert_eq(db.one("select $1::int as n", ["{i}"]).int("n") ?? -9, i)
+  }
+  assert_eq(kept(db), [])
+}
+
+fn test_the_oldest_makes_room() -> ! {
+  let db = postgres.connect(AT + "&statement_cache=1")
+  for q in ["select 1 as n", "select 2 as n"] {
+    for _ in 0..3 {
+      let _ = db.query(q, [])
+    }
+  }
+  // The first was pushed out, and closed with the next message.
+  let left = db.query("select statement from pg_prepared_statements where statement like 'select _ as n'", [])
+  assert_eq(left.len(), 1)
+  assert_eq(left[0].string("statement") ?? "", "select 2 as n")
+
+  // Ones that ran only once go first, whatever their age.
+  var group = postgres.Kept(names: "t_")
+  group.add("a", 2)
+  group.name_it(0)
+  group.add("b", 2)
+  group.add("c", 2)
+  assert_eq(group.find("a"), 0)
+  assert_eq(group.find("b"), -1)
+  assert_eq(group.closing, [])
+  group.name_it(1)
+  group.add("d", 2)
+  assert_eq(group.closing, ["t_1"])
+  assert_eq(group.plans[0].name, "t_2")
+}
+
+// ================================================================ forgotten
+
+fn test_a_table_that_changed() -> ! {
+  let db = postgres.connect(AT)
+  let _ = db.run("create temp table things (id int); insert into things values (1)")
+  let q = "select t.* from things t"
+  for _ in 0..3 {
+    assert_eq(db.one(q, []).columns_of(), ["id"])
+  }
+
+  // Its kept form gives other columns now: it runs again as new.
+  let _ = db.run("alter table things add column city text default 'Laval'")
+  assert_eq(db.one(q, []).columns_of(), ["id", "city"])
+  for _ in 0..3 {
+    assert_eq(db.one(q, []).string("city") ?? "", "Laval")
+  }
+
+  // In a transaction the failure has ended it: it's the answer.
+  let _ = db.run("alter table things drop column city")
+  db.begin()
+  assert_eq(code(db.query(q, [])), "0A000")
+  db.rollback()
+  assert_eq(db.one(q, []).columns_of(), ["id"])
+}
+
+fn test_a_server_that_forgot() -> ! {
+  let db = postgres.connect(AT)
+  let q = "select $1::int as n"
+  for i in 0..3 {
+    let _ = db.query(q, ["{i}"])
+  }
+  let _ = db.run("deallocate all")
+  assert_eq(db.one(q, ["7"]).int("n") ?? -9, 7)
+  assert_eq(db.one(q, ["8"]).int("n") ?? -9, 8)
+  assert_eq(kept(db), [q])
+}
+
+fn test_failures_on_the_way() -> ! {
+  let db = postgres.connect(AT)
+
+  // Named in a run that failed: its columns are asked for in the next one.
+  let q = "select 10 / $1::int as n"
+  assert_eq(db.one(q, ["5"]).int("n") ?? -9, 2)
+  assert_eq(code(db.query(q, ["0"])), "22012")
+  assert_eq(db.one(q, ["2"]).int("n") ?? -9, 5)
+  assert_eq(db.one(q, ["1"]).int("n") ?? -9, 10)
+  assert_eq(code(db.query(q, ["0"])), "22012")
+
+  // SQL the server can't read is never kept.
+  let wrong = "select t.* from (select 1 as n) t where t.nope = 1"
+  for _ in 0..4 {
+    assert_eq(code(db.query(wrong, [])), "42703")
+  }
+  assert_eq(kept(db), [q])
+}
+
+fn test_two_processes_at_the_same_moment() -> ! {
+  let db = postgres.connect(AT)
+  let q = "select $1::int as n"
+  for i in 0..3 {
+    let _ = db.query(q, ["{i}"])
+  }
+
+  // Someone else has the group: the query runs without it, and leaves
+  // nothing behind in it.
+  let group = postgres.group_for(db.kept, q)
+  let held = group.receive() ?? postgres.Kept()
+  assert_eq(db.one(q, ["9"]).int("n") ?? -9, 9)
+  postgres.learned(group, q, "x", postgres.Outcome([], 0, postgres.no_columns(), "".to_bytes(), true, 73))
+  postgres.forget(group, q, true)
+  match group.receive_within(0).value() {
+    none -> {}
+    some(_) -> panic("the group should be taken")
+  }
+  group.send(held)
+  assert_eq(db.one(q, ["5"]).int("n") ?? -9, 5)
+
+  // Forgotten meanwhile: nothing to learn.
+  let other = "select 1 as other"
+  postgres.learned(group, other, "x", postgres.Outcome([], 0, postgres.no_columns(), "".to_bytes(), true, 73))
+  postgres.forget(group, other, true)
+  assert_eq((group.receive() ?? postgres.Kept()).closing, [])
+}
+
+// ================================================================ values
+
+fn test_numbers_in_their_quickest_form() -> ! {
+  let db = postgres.connect(AT)
+  for i in 0..4 {
+    let id = i + 1
+    let n: Numbers = db.one("select {id}::int2 as small, -{id}::int4 as middle, 9007199254740993 * {id}::int8 as large, 0.5::float8 as half, 0.25::float4 as third, true as yes")
+    assert_eq(n, Numbers(id, -id, 9007199254740993 * id, 0.5, 0.25, true))
+
+    let m: Moments = db.one("select '2026-12-26'::date as day, '2026-12-26 10:30'::timestamp as plain, '2026-12-26 10:30-05'::timestamptz as zoned where {id} > 0")
+    assert_eq(m.day, time.date_time(2026, 12, 26, 0, 0, 0))
+    assert_eq(m.plain, time.date_time(2026, 12, 26, 10, 30, 0))
+    assert_eq(m.zoned, time.date_time(2026, 12, 26, 15, 30, 0))
+
+    let l: Label = db.one("select '6ba7b810-9dad-11d1-80b4-00c04fd430c8'::uuid as id where {id} > 0")
+    assert_eq(l.id, "6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+  }
+}
+
+// A float8 read as text is written as the server writes it, kept or not.
+fn test_floats_as_text() -> ! {
+  let db = postgres.connect(AT)
+  let half = db.prepare("select $1::float8 as x, $1::float8::text as said")
+  let all = ["2", "0.1", "-7.25", "1e14", "1e15", "-1234567890123456", "9999999999999998", "1e16", "1e20", "1.5e-7", "0.0001", "-1e-300", "0", "NaN", "Infinity", "-Infinity"]
+  for x in all {
+    let row = half.fetch([x])[0]
+    assert_eq(row.string("x") ?? "", row.string("said") ?? "")
+  }
+  half.release()
+}
+
+fn test_text_that_isnt_a_flag() -> ! {
+  let db = postgres.connect(AT)
+  let yes: Bool = db.one("select 't'::text")
+  assert_eq(yes, true)
+}
+
+// ================================================================ messages
+
+private fn message(kind: Int, body: List[Int]) -> Bytes {
+  let len = body.len() + 4
+  let head = Bytes.from_list([kind, 0, 0, len / 256, len % 256]) ?? "".to_bytes()
+  head + (Bytes.from_list(body) ?? "".to_bytes())
+}
+
+fn test_answers_that_arent_the_usual_one() {
+  let one = postgres.describe_columns(Bytes.from_list([0, 1, 110, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 255, 255, 255, 255, 0, 0]) ?? "".to_bytes())
+  assert_eq(one.names(), ["n"])
+  assert_eq(one.place("n"), 0)
+  assert_eq(one.place("m"), -1)
+  assert_eq(one.place("city"), -1)
+
+  let bound = message(50, [])
+  let row = message(68, [0, 1, 0, 0, 0, 1, 55])
+  let done = message(67, [83, 32, 49, 0])
+  let ready = message(90, [73])
+
+  let usual = postgres.usual_answer(bound + row + done + ready, one)
+  assert_eq("{usual.state} {usual.affected} {usual.count()}", "73 1 1")
+
+  // No number at the end of what it did.
+  assert_eq(postgres.usual_answer(bound + message(67, [66, 0]) + ready, one).affected, 0)
+
+  let others = [
+    "".to_bytes(),
+    row + done + ready,
+    bound + ready + ready + ready,
+    bound + row + done + message(83, [0]) + ready,
+    bound + row + done + message(83, [73]),
+    bound + message(68, [0, 1, 0, 0, 0, 9, 55]) + done + ready,
+  ]
+  for o in others {
+    assert_eq(postgres.usual_answer(o, one).state, 0)
+  }
+}
+
+fn test_an_error_without_a_code() {
+  assert_eq(postgres.field_of("Mhello\0\0".to_bytes(), 67), "")
+}
+
+fn test_rows_whose_lengths_dont_add_up() {
+  for body in [[0, 1, 0, 0, 0, 0, 55], [0, 2, 0, 0, 0, 1, 55]] {
+    let got = match postgres.split(message(68, body), [90]) {
+      ok(_) -> "read"
+      err(e) -> e.message
+    }
+    assert_eq(got, "postgres: the server sent a malformed message")
+  }
+
+  // Half a row waits for the rest.
+  let row = message(68, [0, 1, 0, 0, 0, 1, 55])
+  let half = postgres.split(row + row.slice(0, 9), [90]) catch e {
+    panic(e.message)
+  }
+  assert_eq(half.rest.len(), 9)
+  assert_eq(half.pieces.len(), 1)
+}

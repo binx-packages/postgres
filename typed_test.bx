@@ -175,14 +175,14 @@ fn test_what_cant_be_read_says_the_column() -> ! {
 
   // The value itself is never in the message.
   let kinds = [
-    db.one("select 'secret'::text"), db.one("select true"), db.one("select 'a'::varchar"), db.one("select 'a'::char(1)"),
-    db.one("select '2026-12-26'::date"), db.one("select now()::timestamp"), db.one("select now()"), db.one("select 1.5"),
-    db.one("select gen_random_uuid()"), db.one("select '\{\}'::jsonb"), db.one("select '\{\}'::json"), db.one("select '1 day'::interval"),
-    db.one("select 1.5::real"), db.one("select 1.5::float8"), db.one("select 1::smallint"), db.one("select 1::int"), db.one("select 1::bigint"),
+    db.one_block("select 'secret'::text", [])[0], db.one_block("select true", [])[0], db.one_block("select 'a'::varchar", [])[0], db.one_block("select 'a'::char(1)", [])[0],
+    db.one_block("select '2026-12-26'::date", [])[0], db.one_block("select now()::timestamp", [])[0], db.one_block("select now()", [])[0], db.one_block("select 1.5", [])[0],
+    db.one_block("select gen_random_uuid()", [])[0], db.one_block("select '\{\}'::jsonb", [])[0], db.one_block("select '\{\}'::json", [])[0], db.one_block("select '1 day'::interval", [])[0],
+    db.one_block("select 1.5::real", [])[0], db.one_block("select 1.5::float8", [])[0], db.one_block("select 1::smallint", [])[0], db.one_block("select 1::int", [])[0], db.one_block("select 1::bigint", [])[0],
   ]
   var said: List[String] = []
-  for row in kinds {
-    row.refused(0, "x", "an Int") catch e {
+  for b in kinds {
+    b.refused(b.spot(0, 0), 0, "x", "an Int") catch e {
       said.push(e.message.replace("postgres: column ", "").replace(" that can't be read as an Int, for x", ""))
     }
   }

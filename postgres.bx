@@ -39,6 +39,7 @@
 
 import base64
 import crypto
+import gzip
 import json
 import math
 import net
@@ -127,7 +128,7 @@ enum Link {
           }
         }
 
-        return Conn(self, cfg, pid, key, version, -1, none, none, nothing_kept())
+        return Conn(self, cfg, pid, key, version, -1, none, none, nothing_kept(cfg.statement_cache))
       }
 
       // Every other code asks for the password, in one form or another.
@@ -332,9 +333,10 @@ type Conn {
   // Who hears about each statement (see `traced`): none for nobody.
   tracer: Tracer?
 
-  // The statements the server keeps for it: one message in a mailbox, that
-  // every copy of the connection takes, reads and puts back.
-  kept: Channel[Kept]
+  // The statements the server keeps for it, in groups. Each group is one
+  // message in a channel, which every copy of the connection takes, reads
+  // and puts back.
+  kept: List[Channel[Kept]]
 
   // The server's version, as it says it: "17.2", "16.6 (Debian 16.6-1)".
   fn server_version(self) -> String {
@@ -481,41 +483,49 @@ type Conn {
   private fn ask_now(self, sql: String, params: List[String?], binary: Bool) -> Outcome! {
     let values = values_of(params)?
 
-    if self.cfg.statement_cache == 0 {
+    if self.kept.len() == 0 {
       return self.ask_once(sql, values)?.right()
     }
 
-    var kept = self.take_kept()
-    let plan = kept.plans[sql] ?? Plan("")
-
-    if plan.name == "" {
-      if not kept.plans.has(sql) {
-        // The first time.
-        kept.add(sql, self.cfg.statement_cache)
-        self.kept.send(kept)
-        return self.ask_once(sql, values)?.right()
-      }
-
-      kept.last += 1
-      let name = "binx_{kept.last}"
-      let old = kept.closing
-      kept.closing = []
-      kept.plans[sql] = Plan(name)
-      self.kept.send(kept)
-      return self.ask_first(sql, name, values, closed(old))?.right()
+    let group = group_for(self.kept, sql)
+    var kept = Kept()
+    match group.receive_within(0).value() {
+      some(k) -> kept = k
+      // Another process that uses this connection has it right now.
+      none -> return self.ask_once(sql, values)?.right()
     }
 
-    self.kept.send(kept)
+    let at = kept.find(sql)
+    if at < 0 {
+      // The first time.
+      kept.add(sql, self.cfg.statement_cache / self.kept.len())
+      group.send(kept)
+      return self.ask_once(sql, values)?.right()
+    }
 
-    if not plan.ready {
+    let plan = kept.plans[at]
+    if plan.name == "" {
+      kept.name_it(at)
+      let name = kept.plans[at].name
+      let old = kept.closing
+      kept.closing = []
+      group.send(kept)
+      return self.ask_first(sql, name, values, closed(old))?.right()
+    }
+    group.send(kept)
+
+    if plan.end.len() == 0 {
       // It got its name in a run that failed: describe it now.
       let out = self.ask_described(sql, plan.name, values)
       return self.or_again(sql, values, out)
     }
 
-    let cols = binary ? plan.quick : plan.text
-    self.link.send(bind_with(plan.name, values, binary ? plan.quick_end : plan.text_end, cols.types.len()))
-    self.or_again(sql, values, self.outcome_of(cols)?)
+    if binary {
+      self.link.send(bind_with(plan.name, values, plan.end, plan.cols.count))
+      return self.or_again(sql, values, self.outcome_of(plan.cols.quickly())?)
+    }
+    self.link.send(bind(plan.name, values) + run_it())
+    self.or_again(sql, values, self.outcome_of(plan.cols)?)
   }
 
   // In one trip: Parse the SQL, Bind the values, Describe the columns,
@@ -524,7 +534,7 @@ type Conn {
   private fn ask_once(self, sql: String, values: Bytes) -> Outcome! {
     let parse = message(80, cstr("") + cstr(sql) + int16(0))
 
-    self.link.send(parse + bind("", values, []) + describe_it() + run_it())
+    self.link.send(parse + bind("", values) + describe_it() + run_it())
 
     self.outcome_of(no_columns())
   }
@@ -535,35 +545,20 @@ type Conn {
   private fn ask_first(self, sql: String, name: String, values: Bytes, first: Bytes) -> Outcome! {
     let parse = message(80, cstr(name) + cstr(sql) + int16(0))
 
-    self.link.send(first + parse + bind(name, values, []) + describe_it() + run_it())
+    self.link.send(first + parse + bind(name, values) + describe_it() + run_it())
 
     let out = self.outcome_of(no_columns())?
-    self.learned(sql, name, out)
+    learned(group_for(self.kept, sql), sql, name, out)
     out
   }
 
   @sql(sql)
   private fn ask_described(self, sql: String, name: String, values: Bytes) -> Outcome! {
-    self.link.send(bind(name, values, []) + describe_it() + run_it())
+    self.link.send(bind(name, values) + describe_it() + run_it())
 
     let out = self.outcome_of(no_columns())?
-    self.learned(sql, name, out)
+    learned(group_for(self.kept, sql), sql, name, out)
     out
-  }
-
-  // What a run with a kept statement says about it: its columns, or that
-  // the server doesn't have it.
-  @sql(sql)
-  private fn learned(self, sql: String, name: String, out: Outcome) {
-    var kept = self.take_kept()
-
-    if not out.parsed {
-      kept.plans[sql] = Plan("")
-    } else if out.problem.len() == 0 {
-      kept.plans[sql] = plan_of(name, out.cols)
-    }
-
-    self.kept.send(kept)
   }
 
   // The answer of a kept statement. When the server no longer has it, or a
@@ -572,30 +567,21 @@ type Conn {
   // failure has already ended it, so the failure is the answer.
   @sql(sql)
   private fn or_again(self, sql: String, values: Bytes, out: Outcome) -> Outcome! {
-    let code = out.code()
+    if out.problem.len() == 0 {
+      return out
+    }
 
+    let code = out.code()
     if code != "26000" and code != "0A000" {
       return out.right()
     }
 
-    var kept = self.take_kept()
-    let plan = kept.plans[sql] ?? Plan("")
-    if code == "0A000" and plan.name != "" {
-      kept.closing.push(plan.name)
-    }
-    kept.plans[sql] = Plan("")
-    self.kept.send(kept)
+    forget(group_for(self.kept, sql), sql, code == "0A000")
 
     if out.state != 73 {
       return out.right()
     }
     self.ask_once(sql, values)?.right()
-  }
-
-  // The statements this connection keeps; nothing when another process is
-  // looking at them right now, which only costs it the memory.
-  private fn take_kept(self) -> Kept {
-    self.kept.receive_within(0).value() ?? Kept({}, [], [], 0)
   }
 
   // Reads the server's answer up to "ready for the next query" (Z), and
@@ -608,7 +594,18 @@ type Conn {
 
   // The same, with the error left in the outcome.
   private fn outcome_of(self, cols: Columns) -> Outcome! {
-    let batch = self.link.receive(empty(), [90], after(self.cfg.timeout), self.key_of())
+    let limit = after(self.cfg.timeout)
+
+    // (Out of time, or closed: `receive` finds the same, and deals with it.)
+    let first = self.link.recv(limit) catch late { none }
+    let start = first ?? empty()
+
+    let whole = usual_answer(start, cols)
+    if whole.state != 0 {
+      return whole
+    }
+
+    let batch = self.link.receive(start, [90], limit, self.key_of())
 
     var out = Outcome([], 0, cols, empty(), false, 0)
 
@@ -626,8 +623,7 @@ type Conn {
 
       } else if m.kind == 67 {
         // CommandComplete: "INSERT 0 3", "UPDATE 2", "SELECT 10"...
-        let words = cstring(m.body, 0).split(" ")
-        out.affected = words[words.len() - 1].to_int() ?? 0
+        out.affected = number_before(m.body, m.body.len() - 1)
 
       } else if m.kind == 49 or m.kind == 50 {
         // ParseComplete, BindComplete: the server has the statement.
@@ -756,7 +752,7 @@ type Conn {
     let batch = self.link.receive(empty(), [90], after(self.cfg.timeout), self.key_of())
 
     var params = 0
-    var cols = Columns([], [], [])
+    var cols = no_columns()
 
     for m in batch.msgs {
       if m.kind == 69 {
@@ -773,8 +769,7 @@ type Conn {
       }
     }
 
-    cols.formats = best_formats(cols.types)
-    Statement(self, name, sql, params, cols)
+    Statement(self, name, sql, params, cols.quickly(), cols.best_forms() + run_it())
   }
 
   @sql(sql)
@@ -1281,33 +1276,28 @@ type Block {
 
   // How many rows.
   fn size(self) -> Int {
-    self.cols.types.len() == 0 ? 0 : self.at.len() / self.cols.types.len()
+    self.cols.count == 0 ? 0 : self.at.len() / self.cols.count
   }
 
   // Where the column `name` is; -1 when there is none.
   fn place(self, name: String) -> Int {
-    // (The last one, when two have the same name, as in a `Row`.)
-    var at = self.cols.names.len() - 1
-    while at >= 0 and self.cols.names[at] != name {
-      at -= 1
-    }
-    at
+    self.cols.place(name)
   }
 
   // How every value of a column can be read, NULL apart: 1 with int_now, 2
   // with bool_now, 3 with float_now; 0 for no such way.
   fn direct(self, column: Int) -> Int {
-    let t = self.cols.types[column]
+    let t = self.cols.kind(column)
     if t == 16 {
       return 2
     }
-    if self.cols.formats[column] == 0 {
+    if not self.cols.binary(column) {
       return 0
     }
     if t == 20 or t == 21 or t == 23 {
       return 1
     }
-    t == 700 or t == 701 ? 3 : 0
+    t == 701 ? 3 : 0
   }
 
   @inline
@@ -1328,16 +1318,13 @@ type Block {
 
   @inline
   fn float_now(self, spot: Int) -> Float {
-    if self.data.int32_be(spot - 4) == 8 {
-      return math.float_from_bits(self.data.int64_be(spot))
-    }
-    math.float32_from_bits(self.data.int32_be(spot))
+    math.float_from_bits(self.data.int64_be(spot))
   }
 
   // Where a value is; -1 when it's empty (NULL).
   @inline
   fn spot(self, row: Int, column: Int) -> Int {
-    self.at[row * self.cols.types.len() + column]
+    self.at[row * self.cols.count + column]
   }
 
   // A value as it came; none for NULL.
@@ -1348,86 +1335,70 @@ type Block {
 
   // The value of a spot as each type: none when it isn't one.
   fn string_at(self, spot: Int, column: Int) -> String? {
+    self.text_at(spot, column)
+  }
+
+  private fn text_at(self, spot: Int, column: Int) -> String {
     let v = self.data.slice(spot, spot + self.data.int32_be(spot - 4))
-    if self.cols.formats[column] == 0 {
+    if not self.cols.binary(column) {
       return v.to_string() ?? ""
     }
-    binary_text(self.cols.types[column], v)
+    binary_text(self.cols.kind(column), v)
   }
 
   fn int_at(self, spot: Int, column: Int) -> Int? {
-    if self.direct(column) == 1 {
-      return self.int_now(spot)
-    }
-    (self.string_at(spot, column) ?? "").to_int()
+    self.text_at(spot, column).to_int()
   }
 
   fn float_at(self, spot: Int, column: Int) -> Float? {
-    if self.direct(column) == 3 {
-      return self.float_now(spot)
-    }
-    match self.string_at(spot, column) {
-      none -> none
-      some(s) -> s.to_float()
-    }
+    self.text_at(spot, column).to_float()
   }
 
   fn decimal_at(self, spot: Int, column: Int) -> Decimal? {
-    match self.string_at(spot, column) {
-      none -> none
-      some(s) -> s.to_decimal()
-    }
+    self.text_at(spot, column).to_decimal()
   }
 
   fn bool_at(self, spot: Int, column: Int) -> Bool? {
-    if self.direct(column) == 2 {
-      return self.bool_now(spot)
-    }
-    match self.string_at(spot, column) {
-      none -> none
-      some(s) -> s == "t" or s == "f" ? s == "t" : none
-    }
+    let s = self.text_at(spot, column)
+    s == "t" or s == "f" ? s == "t" : none
   }
 
   fn bytes_at(self, spot: Int, column: Int) -> Bytes? {
     let v = self.data.slice(spot, spot + self.data.int32_be(spot - 4))
-    if self.cols.formats[column] == 1 { v } else { bytea_text(v.to_string() ?? "") }
+    if self.cols.binary(column) { v } else { bytea_text(v.to_string() ?? "") }
   }
 
   fn time_at(self, spot: Int, column: Int) -> time.Time? {
-    let t = self.cols.types[column]
-    if self.cols.formats[column] == 1 and (t == 1184 or t == 1114 or t == 1082) {
+    let t = self.cols.kind(column)
+    if self.cols.binary(column) and (t == 1184 or t == 1114 or t == 1082) {
       return moment_at(t, self.data, spot)
     }
-    text_moment(self.string_at(spot, column) ?? "")
+    text_moment(self.text_at(spot, column))
   }
 
   // JSON text, for a list, a Map or a type of yours: a json or jsonb
   // column as it is, and an array as a JSON list.
   fn json_at(self, spot: Int, column: Int) -> String? {
-    match self.string_at(spot, column) {
-      none -> none
-      some(s) -> array_json(self.cols.types[column], s)
-    }
+    array_json(self.cols.kind(column), self.text_at(spot, column))
   }
 
   // Why a value can't fill `field`. It doesn't say what the value is:
   // messages end up in logs, and it could be a password.
   fn refused(self, spot: Int, column: Int, field: String, want: String) -> ! {
-    let name = self.cols.names[column]
+    let name = self.cols.name(column)
     if spot < 0 {
       return Failed("postgres: column \"{name}\" is empty (NULL) in a row, and {field} must have a value")
     }
-    return Failed("postgres: column \"{name}\" holds {type_name(self.cols.types[column])} that can't be read as {want}, for {field}")
+    return Failed("postgres: column \"{name}\" holds {type_name(self.cols.kind(column))} that can't be read as {want}, for {field}")
   }
 
   fn missing(self, name: String, field: String) -> ! {
-    return Failed("postgres: the query gives no column \"{name}\", which {field} needs (it gives {self.cols.names.join(", ")})")
+    return Failed("postgres: the query gives no column \"{name}\", which {field} needs (it gives {self.cols.names().join(", ")})")
   }
 
   // The names of the columns, in order.
   fn columns_of(self) -> List[String] {
-    self.cols.names
+    self.cols.names()
   }
 }
 
@@ -1441,6 +1412,9 @@ type Statement {
   params: Int
   // (Binary where BinX reads that type's binary form, text for the rest.)
   cols: Columns
+
+  // What a run sends after the values.
+  end: Bytes
 
   // Runs the statement with these values, and gives its rows.
   @fills(blocks)
@@ -1473,7 +1447,7 @@ type Statement {
       return Invalid("postgres: this statement takes {self.params} values, got {params.len()}")
     }
 
-    self.db.link.send(bind(self.name, values_of(params)?, self.cols.formats) + run_it())
+    self.db.link.send(bind_with(self.name, values_of(params)?, self.end, self.cols.count))
 
     // No Describe: the columns are known since `prepare`.
     self.db.outcome(self.cols)
@@ -1752,20 +1726,25 @@ type Outcome {
   }
 
   fn rows(self) -> List[Row] {
-    let c = self.cols
+    let names = self.cols.names()
+    let count = names.len()
     var index: Map[String, Int] = {}
-    for i in 0..c.names.len() {
-      index[c.names[i]] = i
+    var types: List[Int] = []
+    var formats: List[Int] = []
+    for i in 0..count {
+      index[names[i]] = i
+      types.push(self.cols.kind(i))
+      formats.push(if self.cols.binary(i) { 1 } else { 0 })
     }
 
     var out: List[Row] = []
     for b in self.blocks {
       for r in 0..b.size() {
         var values: List[Bytes?] = []
-        for i in 0..c.types.len() {
+        for i in 0..count {
           values.push(b.raw(r, i))
         }
-        out.push(Row(c.names, index, c.types, c.formats, values))
+        out.push(Row(names, index, types, formats, values))
       }
     }
     out
@@ -1785,72 +1764,121 @@ type Outcome {
   }
 }
 
-// A statement of a connection, by its SQL: the name the server keeps it
-// under ("" when it was seen once, and isn't kept), and its columns once
-// they're known.
+// A statement of a connection: the name the server keeps it under ("" when
+// it was seen once, and isn't kept), its columns, and what a run sends after
+// the values (empty until the columns are known).
 type Plan {
-  name: String
-  ready: Bool = false
-
-  // Its columns as text (for a `Row`), and each in the form that's quickest
-  // to read (to fill a type), with what a run sends after the values.
-  text: Columns = Columns([], [], [])
-  text_end: Bytes = "".to_bytes()
-  quick: Columns = Columns([], [], [])
-  quick_end: Bytes = "".to_bytes()
+  sql: String
+  name: String = ""
+  cols: Columns = Columns(0, "".to_bytes(), false)
+  end: Bytes = "".to_bytes()
 }
 
-// A plan ready to run: the server keeps `name`, and gives `cols`.
-private fn plan_of(name: String, cols: Columns) -> Plan {
-  var text = cols
-  text.formats = []
-  for _ in cols.types {
-    text.formats.push(0)
-  }
-
-  var quick = cols
-  quick.formats = best_formats(cols.types)
-
-  Plan(name, true, text, formats_of(text.formats) + run_it(), quick, formats_of(quick.formats) + run_it())
-}
-
+// A group of them. They're in groups because taking one out and putting it
+// back copies the whole group: a query copies a few, not all of them.
 type Kept {
-  plans: Map[String, Plan]
-
-  // The SQL of each, the oldest first.
-  order: List[String]
+  plans: List[Plan] = []
 
   // Names to close, with the next message to the server.
-  closing: List[String]
+  closing: List[String] = []
 
-  // The number of the last name.
-  last: Int
+  // The start of the names it gives, and the number of the last one.
+  names: String = ""
+  last: Int = 0
 
-  // Remembers one more, and forgets the oldest when there are `most`.
-  var fn add(self, sql: String, most: Int) {
-    if self.order.len() >= most {
-      let old = self.order[0]
-      self.order.remove_at(0)
-
-      let plan = self.plans[old] ?? Plan("")
-      if plan.name != "" {
-        self.closing.push(plan.name)
-      }
-      self.plans.remove(old)
+  fn find(self, sql: String) -> Int {
+    var at = self.plans.len() - 1
+    while at >= 0 and self.plans[at].sql != sql {
+      at -= 1
     }
-    self.order.push(sql)
-    self.plans[sql] = Plan("")
+    at
+  }
+
+  // Remembers one more. When there are `most`, the oldest that was seen only
+  // once goes, or the oldest: statements that never repeat don't push out
+  // the ones that do.
+  var fn add(self, sql: String, most: Int) {
+    if self.plans.len() >= most {
+      var out = 0
+      for i in 0..self.plans.len() {
+        if self.plans[i].name == "" {
+          out = i
+          break
+        }
+      }
+      if self.plans[out].name != "" {
+        self.closing.push(self.plans[out].name)
+      }
+      self.plans.remove_at(out)
+    }
+    self.plans.push(Plan(sql))
+  }
+
+  // Gives the plan at `at` the next name.
+  var fn name_it(self, at: Int) {
+    self.last += 1
+    self.plans[at].name = "{self.names}{self.last}"
   }
 }
 
-private fn nothing_kept() -> Channel[Kept] {
-  let box: Channel[Kept] = channel(1)
-  box.send(Kept({}, [], [], 0))
-  box
+// Room for `most` statements: up to 32 groups.
+private fn nothing_kept(most: Int) -> List[Channel[Kept]] {
+  var groups: List[Channel[Kept]] = []
+  for i in 0..(most < 32 ? most : 32) {
+    let box: Channel[Kept] = channel(1)
+    box.send(Kept(names: "binx_{i}_"))
+    groups.push(box)
+  }
+  groups
+}
+
+// The group a statement is in.
+private fn group_for(groups: List[Channel[Kept]], sql: String) -> Channel[Kept] {
+  groups[gzip.crc32c(sql.to_bytes(), 0) % groups.len()]
+}
+
+// What a run with a kept statement says about it: its columns, or that the
+// server doesn't have it. (When another process has the group right now, it
+// stays as it was, and the next run finds out.)
+private fn learned(group: Channel[Kept], sql: String, name: String, out: Outcome) {
+  match group.receive_within(0).value() {
+    none -> {}
+    some(k) -> {
+      var kept = k
+      let at = kept.find(sql)
+      if at >= 0 and kept.plans[at].name == name {
+        if not out.parsed {
+          kept.plans[at] = Plan(sql)
+        } else if out.problem.len() == 0 {
+          kept.plans[at] = Plan(sql, name, out.cols, out.cols.best_forms() + run_it())
+        }
+      }
+      group.send(kept)
+    }
+  }
+}
+
+// A statement the server no longer has, or (`close`) has in a form that no
+// longer works.
+private fn forget(group: Channel[Kept], sql: String, close: Bool) {
+  match group.receive_within(0).value() {
+    none -> {}
+    some(k) -> {
+      var kept = k
+      let at = kept.find(sql)
+      if at >= 0 {
+        if close {
+          kept.closing.push(kept.plans[at].name)
+        }
+        kept.plans[at] = Plan(sql)
+      }
+      group.send(kept)
+    }
+  }
 }
 
 private fn no_columns() -> Columns {
-  Columns([], [], [])
+  Columns(0, empty(), false)
 }
 
 // An outcome with one row: anything else is a failure.
@@ -1865,11 +1893,66 @@ private fn only(out: Outcome) -> Outcome! {
   out
 }
 
-// The columns of a RowDescription.
+/*
+  The columns of an answer, packed in one piece of memory, since a connection
+  keeps many and copies them often. 12 bytes for each: its type (4), the form
+  that's quickest to read (2: 1 for binary, where BinX reads that type's; 0
+  for text), and its name's length (2) and place (4). Then the names.
+*/
 type Columns {
-  names: List[String]
-  types: List[Int]
-  formats: List[Int]
+  count: Int
+  data: Bytes
+
+  // The answer has them in the quickest form; otherwise it's all text.
+  quick: Bool
+
+  @inline
+  fn kind(self, i: Int) -> Int {
+    self.data.int32_be(12 * i)
+  }
+
+  @inline
+  fn binary(self, i: Int) -> Bool {
+    self.quick and self.data.byte(12 * i + 5) == 1
+  }
+
+  fn name(self, i: Int) -> String {
+    let at = self.data.int32_be(12 * i + 8)
+    self.data.slice(at, at + self.data.uint16_be(12 * i + 6)).to_string() ?? ""
+  }
+
+  fn names(self) -> List[String] {
+    var out: List[String] = []
+    for i in 0..self.count {
+      out.push(self.name(i))
+    }
+    out
+  }
+
+  // Where the column `name` is; -1 when there is none. (The last one, when
+  // two have the same name, as in a `Row`.)
+  fn place(self, name: String) -> Int {
+    var at = self.count - 1
+    while at >= 0 and (self.data.uint16_be(12 * at + 6) != name.len() or self.name(at) != name) {
+      at -= 1
+    }
+    at
+  }
+
+  // The same, for an answer that has them in the quickest form.
+  fn quickly(self) -> Columns {
+    Columns(self.count, self.data, true)
+  }
+
+  // That form of each, as Bind asks for them.
+  fn best_forms(self) -> Bytes {
+    var out = Writer()
+    out.int16(self.count)
+    for i in 0..self.count {
+      out.int16(self.data.int16_be(12 * i + 4))
+    }
+    out.done()
+  }
 }
 
 // What a cancel request needs: where the server is, and the session's key.
@@ -1989,30 +2072,34 @@ private fn values_of(params: List[String?]) -> Bytes! {
 }
 
 private fn describe_columns(body: Bytes) -> Columns {
-  var names: List[String] = []
-  var types: List[Int] = []
-  var formats: List[Int] = []
+  let count = body.int16_be(0)
+  var head = Writer()
+  var names = Writer()
   var at = 2
 
-  for _ in 0..body.int16_be(0) {
+  for _ in 0..count {
     let name = cstring(body, at)
     at += name.len() + 1
 
     // After the name: table OID (4), column number (2), type OID (4),
     // size (2), modifier (4), format (2).
-    names.push(name)
-    types.push(body.int32_be(at + 6))
-    formats.push(body.int16_be(at + 16))
+    let kind = body.int32_be(at + 6)
     at += 18
+
+    head.int32(kind)
+    head.int16(if binary_type(kind) { 1 } else { 0 })
+    head.int16(name.len())
+    head.int32(12 * count + names.data.len())
+    names.text(name)
   }
 
-  Columns(names, types, formats)
+  head.bytes(names.done())
+  Columns(count, head.done(), false)
 }
 
-// Bind (B): the values of a statement, and the form each column of its
-// answer should come in ([]: all as text).
-private fn bind(name: String, values: Bytes, formats: List[Int]) -> Bytes {
-  bind_with(name, values, formats_of(formats), formats.len())
+// Bind (B): the values of a statement, and its answer all as text.
+private fn bind(name: String, values: Bytes) -> Bytes {
+  bind_with(name, values, int16(0), 0)
 }
 
 // The same, with the forms of its `columns` columns already written, and
@@ -2028,15 +2115,6 @@ private fn bind_with(name: String, values: Bytes, end: Bytes, columns: Int) -> B
   out.byte(0)
   out.bytes(values)
   out.bytes(end)
-  out.done()
-}
-
-private fn formats_of(formats: List[Int]) -> Bytes {
-  var out = Writer()
-  out.int16(formats.len())
-  for f in formats {
-    out.int16(f)
-  }
   out.done()
 }
 
@@ -2092,15 +2170,6 @@ private fn closed(names: List[String]) -> Bytes {
   out
 }
 
-// The form to ask for each column: binary where BinX reads that type's.
-private fn best_formats(types: List[Int]) -> List[Int] {
-  var out: List[Int] = []
-  for t in types {
-    out.push(if binary_type(t) { 1 } else { 0 })
-  }
-  out
-}
-
 // ================================================================ transactions
 
 /*
@@ -2151,7 +2220,7 @@ fn identifier(name: String) -> String {
 // (20), int2 (21), int4 (23), date (1082), timestamp (1114), timestamptz
 // (1184) and uuid (2950).
 private fn binary_type(t: Int) -> Bool {
-  has([16, 17, 20, 21, 23, 1082, 1114, 1184, 2950], t)
+  has([16, 17, 20, 21, 23, 701, 1082, 1114, 1184, 2950], t)
 }
 
 // ================================================================ copy
@@ -2327,7 +2396,7 @@ fn pool(url: String, size: Int) -> Conn! {
   let box: Channel[Ask] = channel()
   spawn keep(box, cfg, size, first)
 
-  Conn(Pooled(box), cfg, 0, 0, first.version, -1, none, none, nothing_kept())
+  Conn(Pooled(box), cfg, 0, 0, first.version, -1, none, none, [])
 }
 
 // ================================================================ shards
@@ -2621,6 +2690,43 @@ private fn borrow(box: Channel[Ask]) -> Conn! {
 
 // ================================================================ rows
 
+// A float8 as PostgreSQL writes it: 2 (not 2.0), 1.5e-07, 1e+15, Infinity.
+private fn float_text(x: Float) -> String {
+  if x.is_nan() {
+    return "NaN"
+  }
+
+  let sign = x < 0.0 ? "-" : ""
+  if x == x + x and x != 0.0 {
+    return "{sign}Infinity"
+  }
+
+  var text = "{x}"
+  if text.ends_with(".0") {
+    text = text.slice(0, text.len() - 2)
+  }
+
+  // From 1e+15 on, it has an exponent there.
+  if x.abs() >= 1e15 and not text.contains("e") {
+    var digits = text.slice(sign.len(), text.len())
+    while digits.ends_with("0") {
+      digits = digits.slice(0, digits.len() - 1)
+    }
+    let more = digits.len() > 1 ? "." : ""
+    return "{sign}{digits.slice(0, 1)}{more}{digits.slice(1, digits.len())}e+15"
+  }
+
+  // And an exponent has its sign and two digits.
+  match text.find("e") {
+    none -> text
+    some(at) -> {
+      let below = text.slice(at + 1, at + 2) == "-"
+      let power = text.slice(below ? at + 2 : at + 1, text.len()).pad_left(2, "0")
+      "{text.slice(0, at)}e{below ? "-" : "+"}{power}"
+    }
+  }
+}
+
 // A binary value written the way PostgreSQL writes its text form.
 private fn binary_text(t: Int, v: Bytes) -> String {
   if t == 16 {
@@ -2634,6 +2740,9 @@ private fn binary_text(t: Int, v: Bytes) -> String {
   }
   if t == 21 {
     return "{v.int16_be(0)}"
+  }
+  if t == 701 {
+    return float_text(math.float_from_bits(v.int64_be(0)))
   }
   if t == 17 {
     return "\\x{v.hex()}"
@@ -3045,11 +3154,25 @@ private fn raise(body: Bytes) -> ! {
 // the next message).
 private fn split(buf: Bytes, stop: List[Int]) -> Batch! {
   var msgs: List[Msg] = []
-  var rows: List[Int] = []
+  var rows = Rows()
   var at = 0
   let end = buf.len()
 
   while end - at >= 5 {
+    let kind = buf.byte(at)
+
+    if kind == 68 {
+      rows.read(buf, at)
+      if rows.broken {
+        return Unavailable("postgres: the server sent a malformed message", {"broken": "yes"})
+      }
+      if rows.next == at {
+        break
+      }
+      at = rows.next
+      continue
+    }
+
     let len = buf.int32_be(at + 1)
     if len < 4 {
       return Unavailable("postgres: the server sent a malformed message", {"broken": "yes"})
@@ -3059,35 +3182,114 @@ private fn split(buf: Bytes, stop: List[Int]) -> Batch! {
     if next > end {
       break
     }
+    msgs.push(Msg(kind, buf.slice(at + 5, next)))
+    at = next
 
-    let kind = buf.byte(at)
-    if kind == 68 {
-      // A DataRow: how many values, then each one's length and bytes.
+    if has(stop, kind) {
+      return Batch(msgs, pieces_of(buf, rows.at), buf.slice(at, end), true)
+    }
+  }
+
+  Batch(msgs, pieces_of(buf, rows.at), buf.slice(at, end), false)
+}
+
+// Where each value of the rows (DataRow, D) in a piece starts; -1 for NULL.
+type Rows {
+  at: List[Int] = []
+
+  // After the last whole row read.
+  next: Int = 0
+
+  // A row whose lengths don't add up.
+  broken: Bool = false
+
+  // Reads the rows that follow each other from `from` on.
+  var fn read(self, buf: Bytes, from: Int) {
+    let end = buf.len()
+    var at = from
+
+    while end - at >= 7 and buf.byte(at) == 68 {
+      let next = at + 1 + buf.int32_be(at + 1)
+      if next > end {
+        break
+      }
+
+      // How many values, then each one's length and bytes.
       var p = at + 7
       for _ in 0..buf.int16_be(at + 5) {
+        if p + 4 > next {
+          self.broken = true
+          return
+        }
         let n = buf.int32_be(p)
         p += 4
         if n < 0 {
-          rows.push(-1)
+          self.at.push(-1)
         } else {
-          rows.push(p)
+          self.at.push(p)
           p += n
         }
       }
       if p != next {
-        return Unavailable("postgres: the server sent a malformed message", {"broken": "yes"})
+        self.broken = true
+        return
       }
-    } else {
-      msgs.push(Msg(kind, buf.slice(at + 5, next)))
+      at = next
     }
-    at = next
 
-    if has(stop, kind) {
-      return Batch(msgs, pieces_of(buf, rows), buf.slice(at, end), true)
-    }
+    self.next = at
+  }
+}
+
+/*
+  The answer of a statement the server keeps, when it came in one piece and
+  went well, as most do: BindComplete, rows, CommandComplete, ReadyForQuery.
+  Read in one go, with nothing copied. Its `state` is 0 for any other
+  answer, which `split` then takes apart message by message.
+*/
+private fn usual_answer(buf: Bytes, cols: Columns) -> Outcome {
+  let other = Outcome([], 0, cols, empty(), false, 0)
+  let end = buf.len()
+
+  if end < 16 or buf.byte(0) != 50 or buf.int32_be(1) != 4 {
+    return other
   }
 
-  Batch(msgs, pieces_of(buf, rows), buf.slice(at, end), false)
+  var rows = Rows()
+  rows.read(buf, 5)
+  let done = rows.next
+  if rows.broken or end - done < 11 or buf.byte(done) != 67 {
+    return other
+  }
+
+  // CommandComplete, then ReadyForQuery (6 bytes) as the last thing.
+  let ready = done + 1 + buf.int32_be(done + 1)
+  if ready != end - 6 or buf.byte(ready) != 90 {
+    return other
+  }
+
+  var out = other
+  out.affected = number_before(buf, ready - 1)
+  out.parsed = true
+  out.state = buf.byte(end - 1)
+  if rows.at.len() > 0 {
+    out.blocks = [Block(cols, buf, rows.at)]
+  }
+  out
+}
+
+// The number that ends at `end` (not included): 3 of "INSERT 0 3"; 0 when
+// there's none.
+private fn number_before(buf: Bytes, end: Int) -> Int {
+  var n = 0
+  var tens = 1
+  var at = end - 1
+  while at >= 0 and buf.byte(at) >= 48 and buf.byte(at) <= 57 {
+    n += (buf.byte(at) - 48) * tens
+    tens *= 10
+    at -= 1
+  }
+  n
 }
 
 private fn pieces_of(buf: Bytes, rows: List[Int]) -> List[Piece] {
