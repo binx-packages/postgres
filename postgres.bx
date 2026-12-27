@@ -1949,17 +1949,13 @@ type Columns {
   // Where the column `name` is; -1 when there is none. (The last one, when
   // two have the same name, as in a `Row`.)
   fn place(self, name: String) -> Int {
-    let size = name.len()
-    if size == 0 {
-      return self.place_of_empty()
-    }
-
     // Every query that fills a type looks for each of its columns, so the
-    // first letter and the length rule out most without looking further.
-    let first = name.byte(0)
+    // first letter rules out most without looking further. (PostgreSQL has
+    // no column without a name.)
+    let first = name == "" ? -1 : name.byte(0)
     var at = self.count - 1
     while at >= 0 {
-      if self.data.byte(12 * at + 4) == first and self.data.byte(12 * at + 7) == size & 255 and self.is_named(at, name) {
+      if self.data.byte(12 * at + 4) == first and self.data.uint16_be(12 * at + 6) == name.len() and self.is_named(at, name) {
         return at
       }
       at -= 1
@@ -1967,22 +1963,10 @@ type Columns {
     -1
   }
 
-  // A column with no name (`select 1 as ""`).
-  private fn place_of_empty(self) -> Int {
-    var at = self.count - 1
-    while at >= 0 and self.data.uint16_be(12 * at + 6) > 0 {
-      at -= 1
-    }
-    at
-  }
-
-  // Is `name` the name of column `i`? Compared where it is.
+  // Is `name`, as long as the name of column `i` and with the same first
+  // letter, that name? Compared where it is.
   private fn is_named(self, i: Int, name: String) -> Bool {
-    let size = self.data.uint16_be(12 * i + 6)
-    if size != name.len() {
-      return false
-    }
-
+    let size = name.len()
     let from = self.data.int32_be(12 * i + 8)
     var k = 1
     while k < size and self.data.byte(from + k) == name.byte(k) {

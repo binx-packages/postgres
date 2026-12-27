@@ -192,6 +192,12 @@ fn test_errors_from_the_server() {
   assert_eq(count_error(c.run("select * from nowhere")).starts_with("postgres: relation \"nowhere\" does not exist"), true)
   assert_eq(error_of(c.query("select 1 as x", ["extra"])), "postgres: bind message supplies 1 parameters, but prepared statement \"\" requires 0 [08P01]")
   assert_eq(error_of(c.query("select 1", list_of(70000))), "postgres: at most 65535 values in one statement, got 70000")
+
+  // The same from a query the connection remembers (from its second run),
+  // which still works.
+  assert_eq(rows(c, "select 1 as one", [])[0].int("one") ?? 0, 1)
+  assert_eq(rows(c, "select 1 as one", [])[0].int("one") ?? 0, 1)
+  assert_eq(error_of(c.query("select 1 as one", list_of(70000))), "postgres: at most 65535 values in one statement, got 70000")
   // The connection still works after an error.
   assert_eq(rows(c, "select 1 as one", [])[0].int("one") ?? 0, 1)
   assert_eq(count_error(c.run("")), "ok: 0")
