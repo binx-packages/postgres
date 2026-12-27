@@ -134,6 +134,55 @@ fn test_a_server_that_ignores_the_cancel() {
   l.close_listener()
 }
 
+// Logs the client in, then keeps the connection and never reads again.
+fn unread(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  let _ = c.read_bytes()
+  c.write_bytes(postgres.message(82, postgres.int32(0)) + postgres.message(90, "I".to_bytes()))
+  time.sleep(60_000)
+  c.close()
+}
+
+// A statement too big for the system to keep on its way ends at the time
+// limit too, and the connection isn't used again.
+fn test_a_server_that_stops_reading() -> ! {
+  let l = net.listen(0) ?? panic("no free port")
+  spawn unread(l)
+
+  let c = postgres.connect("postgres://ana@127.0.0.1:{l.port}/shop?sslmode=disable&timeout=300")
+  let t0 = time.now_ms()
+  let e = failure(c.query("select length($1)", ["x".repeat(20_000_000)]))
+  assert(e.message.contains("didn't take the statement in time"), e.message)
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  assert(time.now_ms() - t0 < 5_000, "took {time.now_ms() - t0} ms")
+  assert_eq(failure(c.query("select 1", [])).message, "postgres: the connection is closed")
+}
+
+// Says yes to TLS, and nothing after that.
+fn half_secure(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  let _ = c.read_bytes()
+  c.write("S")
+  time.sleep(60_000)
+  c.close()
+}
+
+fn test_connect_timeout_covers_the_tls_request_and_handshake() {
+  let silent = net.listen(0) ?? panic("no free port")
+  spawn mute(silent)
+  let half = net.listen(0) ?? panic("no free port")
+  spawn half_secure(half)
+
+  for port in [silent.port, half.port] {
+    let t0 = time.now_ms()
+    match postgres.connect("postgres://ana@127.0.0.1:{port}/shop?connect_timeout=1") {
+      ok(_) -> panic("connected to a silent server")
+      err(e) -> assert_eq(e.message.starts_with("postgres: "), true)
+    }
+    assert(time.now_ms() - t0 < 2500, "took {time.now_ms() - t0} ms")
+  }
+}
+
 fn test_a_server_that_cant_be_reached_in_time() {
   // 192.0.2.1 is reserved for examples: nothing answers there. (Where the
   // network has no route at all, it fails sooner, with its own reason.)

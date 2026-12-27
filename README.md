@@ -80,7 +80,7 @@ Settings after the `?`:
 |---|---|---|
 | `sslmode` | `prefer` | `prefer`: TLS when the server offers it. `require`: TLS or nothing. `disable`: never. `verify-ca` and `verify-full` mean `require`. |
 | `sslrootcert` | the system's | A PEM file of certificate authorities to trust instead, for a server with its own (most cloud databases give you one). |
-| `connect_timeout` | none | Seconds to wait for the connection, as in `libpq`. |
+| `connect_timeout` | none | Seconds to wait for the connection, TLS and the login included. |
 | `timeout` | none | Milliseconds to wait for each answer; past it, the statement is cancelled. See [time limits](#time-limits-and-cancelling). |
 | `statement_timeout` | the server's | Milliseconds the server lets a statement run (PostgreSQL's own setting). |
 | `statement_cache` | `256` | How many queries a connection remembers: one that runs again isn't read and planned again by the server. `0` turns it off, which PgBouncer needs in its transaction mode, unless its `max_prepared_statements` is set (version 1.21 and later). |
@@ -298,12 +298,12 @@ for note in orders.notes {
 
 | | Does |
 |---|---|
-| `?connect_timeout=5` | Gives up connecting after 5 seconds. |
-| `db.with_timeout(ms)` or `?timeout=ms` | Waits at most `ms` for each answer. Past it, the statement is cancelled on the server, and the call fails with `Unavailable` and `e.fields["timeout"]` set to `"yes"`. The connection stays usable. |
+| `?connect_timeout=5` | Gives up connecting after 5 seconds, TLS and the login included. |
+| `db.with_timeout(ms)` or `?timeout=ms` | Waits at most `ms` for the server to take the statement, and at most `ms` for each answer. Past it, the statement is cancelled on the server, and the call fails with `Unavailable` and `e.fields["timeout"]` set to `"yes"`. The connection stays usable. |
 | `?statement_timeout=ms` | The server's own limit: it cancels the statement itself. |
 | `db.cancel()` | From any process, stops the statement this connection is running: it fails with `Unavailable` (SQLSTATE 57014). Does nothing when none is running. |
 
-If the server doesn't answer the cancel either (a network that went silent), the call fails with "no answer in time: close this connection", and `e.fields["broken"]` is `"yes"`. A pool replaces such a connection by itself.
+If the server doesn't answer the cancel either (a network that went silent), the call fails with "no answer in time: close this connection", and `e.fields["broken"]` is `"yes"`. The same when it stopped reading before it had the whole statement: "the server didn't take the statement in time". A pool replaces such a connection by itself.
 
 ## Failures
 

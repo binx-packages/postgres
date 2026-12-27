@@ -57,7 +57,8 @@ enum Link {
   Pooled(box: Channel[Ask])
 
   // The startup message, then the login, until the server is ready.
-  fn startup(self, cfg: Config) -> Conn! {
+  // All of it by `deadline` (0: no limit).
+  fn startup(self, cfg: Config, deadline: Int) -> Conn! {
     var params = cstr("user") + cstr(cfg.user) + cstr("database") + cstr(cfg.database)
     params = params + cstr("client_encoding") + cstr("UTF8")
     params = params + cstr("application_name") + cstr(cfg.application)
@@ -78,9 +79,8 @@ enum Link {
     let body = int32(196608) + params + zero()
 
     // A failed send shows up as a closed connection when the answer is read.
-    self.send(int32(body.len() + 4) + body) catch unsent {}
+    self.send(int32(body.len() + 4) + body, deadline) catch unsent {}
 
-    let deadline = after(cfg.connect_timeout)
     var rest = empty()
     var first = ""
     var auth = ""
@@ -203,18 +203,18 @@ enum Link {
         return Unauthorized("postgres: the server asks for a login method BinX doesn't support (code {code}): use scram-sha-256, md5 or password in pg_hba.conf")
       }
 
-      self.send(message(112, reply)) catch unsent {}
+      self.send(message(112, reply), deadline) catch unsent {}
     }
   }
 
-  // Sends `data`, or fails: the connection is closed, and can't be used.
-  fn send(self, data: Bytes) -> ! {
-    var sent = false
-
-    match self {
-      Plain(c) -> sent = c.write_bytes(data)
-      Secure(c) -> sent = c.write_bytes(data)
-      Pooled(_) -> {}
+  // Sends `data` by `deadline` (a time.now_ms() moment; 0 for none), or
+  // fails: the connection is closed, or the server stopped reading, and it
+  // can't be used.
+  fn send(self, data: Bytes, deadline: Int) -> ! {
+    let sent = self.write(data, deadline) catch late {
+      // Half a message may have gone: nothing can follow it.
+      self.shut()
+      return Unavailable("postgres: the server didn't take the statement in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
     }
 
     if not sent {
@@ -222,7 +222,16 @@ enum Link {
     }
   }
 
-  // Closes the socket (only the one owner of a connection does).
+  private fn write(self, data: Bytes, deadline: Int) -> Bool! {
+    var sent = false
+    match self {
+      Plain(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      Secure(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      Pooled(_) -> {}
+    }
+    sent
+  }
+
   // This process has the connection from now on. false if it's closed.
   fn keep(self) -> Bool {
     match self {
@@ -232,6 +241,7 @@ enum Link {
     }
   }
 
+  // Closes the socket (only the one owner of a connection does).
   fn shut(self) {
     match self {
       Plain(c) -> c.close()
@@ -368,7 +378,7 @@ type Conn {
       Pooled(box) -> box.send(Shut)
       _ -> {
         // Terminate (X), so the server doesn't log a lost connection.
-        self.link.send(message(88, empty())) catch gone {}
+        self.link.send(message(88, empty()), after(self.cfg.timeout)) catch gone {}
         self.link.shut()
       }
     }
@@ -442,7 +452,7 @@ type Conn {
   fn run_now(self, sql: String) -> Int! {
     // The simple query protocol ("Q"): the only one that takes several
     // statements at once.
-    self.link.send(message(81, cstr(sql)))
+    self.link.send(message(81, cstr(sql)), after(self.cfg.timeout))
 
     self.outcome(no_columns())?.affected
   }
@@ -510,7 +520,7 @@ type Conn {
       }
       group.send(kept)
 
-      self.link.send(question)
+      self.link.send(question, after(self.cfg.timeout))
       let out = self.outcome_of(binary ? cols.quickly() : cols)?
       return out.problem.len() == 0 ? out : self.or_again(sql, values_of(params)?, out)
     }
@@ -547,7 +557,7 @@ type Conn {
   private fn ask_once(self, sql: String, values: Bytes) -> Outcome! {
     let parse = message(80, cstr("") + cstr(sql) + int16(0))
 
-    self.link.send(parse + bind("", values) + describe_it() + run_it())
+    self.link.send(parse + bind("", values) + describe_it() + run_it(), after(self.cfg.timeout))
 
     self.outcome_of(no_columns())
   }
@@ -558,7 +568,7 @@ type Conn {
   private fn ask_first(self, sql: String, name: String, values: Bytes, first: Bytes) -> Outcome! {
     let parse = message(80, cstr(name) + cstr(sql) + int16(0))
 
-    self.link.send(first + parse + bind(name, values) + describe_it() + run_it())
+    self.link.send(first + parse + bind(name, values) + describe_it() + run_it(), after(self.cfg.timeout))
 
     let out = self.outcome_of(no_columns())?
     learned(group_for(self.kept, sql), sql, name, out)
@@ -567,7 +577,7 @@ type Conn {
 
   @sql(sql)
   private fn ask_described(self, sql: String, name: String, values: Bytes) -> Outcome! {
-    self.link.send(bind(name, values) + describe_it() + run_it())
+    self.link.send(bind(name, values) + describe_it() + run_it(), after(self.cfg.timeout))
 
     let out = self.outcome_of(no_columns())?
     learned(group_for(self.kept, sql), sql, name, out)
@@ -732,7 +742,7 @@ type Conn {
       _ -> {}
     }
 
-    self.link.send(sync())
+    self.link.send(sync(), after(self.cfg.timeout))
 
     let batch = self.link.receive(empty(), [90], after(self.cfg.timeout), self.key_of())
     let state = batch.msgs[batch.msgs.len() - 1].body.byte(0)
@@ -760,7 +770,7 @@ type Conn {
     let parse = message(80, cstr(name) + cstr(sql) + int16(0))
     let describe = message(68, octets([83]) + cstr(name))
 
-    self.link.send(parse + describe + sync())
+    self.link.send(parse + describe + sync(), after(self.cfg.timeout))
 
     let batch = self.link.receive(empty(), [90], after(self.cfg.timeout), self.key_of())
 
@@ -825,7 +835,7 @@ type Conn {
 
   @sql(sql)
   fn copy_in_now(self, sql: String, pieces: Channel[String]) -> Int! {
-    self.link.send(message(81, cstr(sql)))
+    self.link.send(message(81, cstr(sql)), after(self.cfg.timeout))
 
     // The server answers CopyInResponse (G) when it's ready for the data, or
     // an error and ReadyForQuery (Z) when the SQL is wrong.
@@ -848,13 +858,13 @@ type Conn {
       batch = batch + message(100, piece.to_bytes())
 
       if batch.len() >= 65536 {
-        self.link.send(batch)
+        self.link.send(batch, after(self.cfg.timeout))
         batch = empty()
       }
     }
 
     // CopyDone (c), then the result.
-    self.link.send(batch + message(99, empty()))
+    self.link.send(batch + message(99, empty()), after(self.cfg.timeout))
 
     self.outcome(no_columns())?.affected
   }
@@ -902,7 +912,7 @@ type Conn {
 
   @sql(sql)
   fn copy_out_now(self, sql: String, pieces: Channel[String]) -> Int! {
-    self.link.send(message(81, cstr(sql)))
+    self.link.send(message(81, cstr(sql)), after(self.cfg.timeout))
 
     let deadline = after(self.cfg.timeout)
     var rest = empty()
@@ -1456,7 +1466,7 @@ type Statement {
       return Invalid("postgres: this statement takes {self.params} values, got {params.len()}")
     }
 
-    self.db.link.send(asking(bind_head(self.name), params, self.end, self.cols.count)?)
+    self.db.link.send(asking(bind_head(self.name), params, self.end, self.cols.count)?, after(self.db.cfg.timeout))
 
     // No Describe: the columns are known since `prepare`.
     self.db.outcome(self.cols)
@@ -1465,7 +1475,7 @@ type Statement {
   // Frees the statement on the server.
   fn release(self) -> ! {
     // Close (C) a Statement (S), by name.
-    self.db.link.send(closed([self.name]) + sync())
+    self.db.link.send(closed([self.name]) + sync(), after(self.db.cfg.timeout))
 
     let _ = self.db.outcome(no_columns())?
   }
@@ -1571,17 +1581,20 @@ type Config {
 
   // One server: `host` and `port`.
   fn open_one(self) -> Conn! {
+    // connect_timeout covers all of it: connecting, TLS and the login.
+    let deadline = after(self.connect_timeout)
     let tcp = self.reach()
 
     if self.ssl == "disable" {
-      return Plain(tcp).startup(self)
+      return Plain(tcp).startup(self, deadline)
     }
 
     // Ask for TLS first (SSLRequest). The answer is exactly one byte:
     // anything sent with it would come from before the encryption, so it's
     // refused, as libpq does since CVE-2021-23222.
     let asked = tcp.write_bytes(int32(8) + int32(80877103))
-    let answer = if asked { tcp.read_bytes() ?? empty() } else { empty() }
+    let heard = if asked { Plain(tcp).recv(deadline) catch late { none } } else { none }
+    let answer = heard ?? empty()
 
     if answer.len() != 1 {
       tcp.close()
@@ -1590,12 +1603,12 @@ type Config {
 
     // "S": the server speaks TLS.
     if answer.byte(0) == 83 {
-      let secured = if self.ca == "" {
-        tls.upgrade(tcp, self.host) catch e { return Unavailable("postgres: {e.message}") }
-      } else {
-        tls.upgrade_with(tcp, self.host, self.ca) catch e { return Unavailable("postgres: {e.message}") }
+      // Without a limit of its own, a handshake still ends after a minute.
+      let limit = if deadline > 0 { deadline } else { time.now_ms() + 60_000 }
+      let secured = tls.upgrade_using(tcp, self.host, tls.Client(self.ca, "", "", []), limit) catch e {
+        return Unavailable("postgres: {e.message}")
       }
-      return Secure(secured).startup(self)
+      return Secure(secured).startup(self, deadline)
     }
 
     if self.ssl == "require" {
@@ -1603,7 +1616,7 @@ type Config {
       return Unavailable("postgres: the server at {self.host}:{self.port} doesn't accept TLS, and sslmode=require asks for it")
     }
 
-    Plain(tcp).startup(self)
+    Plain(tcp).startup(self, deadline)
   }
 
   // The TCP connection, within connect_timeout when there is one.
@@ -2348,6 +2361,13 @@ fn listen(url: String, channels: List[String]) -> Listener! {
 // The moment `ms` milliseconds from now, or 0 (no limit) for 0.
 private fn after(ms: Int) -> Int {
   if ms > 0 { time.now_ms() + ms } else { 0 }
+}
+
+// How many ms are left until `deadline`: at least one, so a deadline just
+// passed still gets its error.
+private fn left_until(deadline: Int) -> Int {
+  let left = deadline - time.now_ms()
+  if left > 1 { left } else { 1 }
 }
 
 // ================================================================ tracing
