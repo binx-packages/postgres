@@ -145,6 +145,89 @@ fn test_a_transaction_commits_or_rolls_back_as_a_whole() -> ! {
   c.close()
 }
 
+type Placed {
+  id: Int
+  city: String
+}
+
+// A transaction gives what its function gives.
+fn test_a_transaction_gives_a_value() -> ! {
+  let shared = postgres.pool(url(), 2)
+  for c in [db()?, shared] {
+    c.run("drop table if exists placed; create table placed (id serial primary key, city text not null)")
+
+    let id = c.transaction(fn(tx) -> Int! {
+      tx.one("insert into placed (city) values ('Laval') returning id", []).int("id") ?? 0
+    })
+    assert_eq(id, 1)
+
+    let order = c.transaction_with("serializable", fn(tx) -> Placed! {
+      let row = tx.one("insert into placed (city) values ('Gatineau') returning id, city", [])
+      Placed(row.int("id") ?? 0, row.string("city") ?? "")
+    })
+    assert_eq(order, Placed(2, "Gatineau"))
+
+    let lost = c.transaction(fn(tx) -> Int! {
+      tx.exec("insert into placed (city) values ('Longueuil')", [])
+      return NotFound("no such customer")
+    }) catch NotFound {
+      -1
+    }
+    assert_eq(lost, -1)
+    assert_eq(count(c, "placed"), 2)
+    c.run("drop table placed")
+    c.close()
+  }
+}
+
+// A statement failed, and the function hid it: PostgreSQL answers "commit" by
+// undoing everything. That's a failure, not a value.
+fn test_a_commit_that_undoes_everything_fails() -> ! {
+  let shared = postgres.pool(url(), 1)
+  for c in [db()?, shared] {
+    c.run("drop table if exists hidden; create table hidden (id int primary key)")
+    let id = c.transaction(fn(tx) -> Int! {
+      tx.exec("insert into hidden values (1)", [])
+      let _ = tx.exec("insert into hidden values (1)", []) catch _ {
+        0
+      }
+      1
+    }) catch Failed {
+      -1
+    }
+    assert_eq(count(c, "hidden"), 0)
+    assert_eq(id, -1)
+    assert_eq(c.status(), "idle")
+
+    // With a savepoint, the rest is kept.
+    let kept = c.transaction(fn(tx) -> Int! {
+      tx.exec("insert into hidden values (1)", [])
+      tx.savepoint("again")
+      let _ = tx.exec("insert into hidden values (1)", []) catch _ {
+        tx.rollback_to("again")
+        0
+      }
+      7
+    })
+    assert_eq(kept, 7)
+    assert_eq(count(c, "hidden"), 1)
+    c.run("drop table hidden")
+    c.close()
+  }
+}
+
+// The same by hand.
+fn test_commit_by_hand_says_so_too() -> ! {
+  let c = db()
+  c.begin()
+  let _ = c.run("select 1 / 0") catch _ {
+    0
+  }
+  assert_eq(outcome(c.commit()), "Failed: postgres: the commit undid the transaction: a statement in it had failed, and its failure was caught")
+  assert_eq(c.status(), "idle")
+  c.close()
+}
+
 // ------------------------------------------------------------ server errors
 
 @sql(code)

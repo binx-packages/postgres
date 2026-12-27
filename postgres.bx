@@ -454,7 +454,13 @@ type Conn {
     // statements at once.
     self.link.send(message(81, cstr(sql)), after(self.cfg.timeout))
 
-    self.outcome(no_columns())?.affected
+    let out = self.outcome(no_columns())
+    // After a statement that failed, PostgreSQL answers "commit" with
+    // ROLLBACK, and no error: nothing of the transaction was kept.
+    if out.undone and sql.trim().lower() == "commit" {
+      return error("postgres: the commit undid the transaction: a statement in it had failed, and its failure was caught")
+    }
+    out.affected
   }
 
   // Runs one statement with its values. `binary`: ask for each column in
@@ -647,6 +653,7 @@ type Conn {
       } else if m.kind == 67 {
         // CommandComplete: "INSERT 0 3", "UPDATE 2", "SELECT 10"...
         out.affected = number_before(m.body, m.body.len() - 1)
+        out.undone = m.body.len() == 9 and m.body.slice(0, 8) == "ROLLBACK".to_bytes()
 
       } else if m.kind == 49 or m.kind == 50 {
         // ParseComplete, BindComplete: the server has the statement.
@@ -690,7 +697,7 @@ type Conn {
     self.run("release savepoint {identifier(name)}")
   }
 
-  fn transaction(self, work: fn(Conn) -> !) -> ! {
+  fn transaction[T](self, work: fn(Conn) -> T!) -> T! {
     self.transaction_with("", work)
   }
 
@@ -698,7 +705,7 @@ type Conn {
   // default), "repeatable read" or "serializable". Under the last two, a
   // transaction that clashes with another fails with Conflict (SQLSTATE
   // 40001): run it again.
-  fn transaction_with(self, isolation: String, work: fn(Conn) -> !) -> ! {
+  fn transaction_with[T](self, isolation: String, work: fn(Conn) -> T!) -> T! {
     var start = "begin"
 
     if isolation != "" {
@@ -712,26 +719,26 @@ type Conn {
     match self.link {
       Pooled(box) -> {
         let c = self.borrow_for(box)
-        c.transaction_with(isolation, work) catch e {
-          c.give_back_after(box, e)
-          return e
+        let out: T! = c.transaction_with(isolation, work)
+        match out {
+          err(e) -> c.give_back_after(box, e)
+          _ -> c.give_back(box)
         }
-        c.give_back(box)
-        return
+        return out
       }
       _ -> {}
     }
 
     self.run(start)
 
-    work(self) catch e {
+    let out: T! = work(self)
+    match out {
       // Undo, then fail with the same error. If even the rollback can't
       // reach the server, the server undoes it when the connection drops.
-      self.run("rollback") catch ignored {}
-      return e
+      err(_) -> self.run("rollback") catch _ {}
+      _ -> self.run("commit")
     }
-
-    self.run("commit")
+    out
   }
 
   // Where the connection stands: "idle", "transaction" (inside one) or
@@ -1738,6 +1745,9 @@ type Outcome {
 
   // The state after it: I(dle), T(ransaction), E(rror in one).
   state: Int
+
+  // The last statement's answer was ROLLBACK.
+  undone: Bool = false
 
   fn count(self) -> Int {
     var n = 0

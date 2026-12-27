@@ -161,6 +161,16 @@ db.transaction(fn(tx) -> ! {
 })
 ```
 
+It gives what the function gives, like Laravel's `DB::transaction`:
+
+```
+let id = db.transaction(fn(tx) -> Int! {
+  tx.one("insert into orders (city) values ($1) returning id", [city]).int("id") ?? 0
+})
+```
+
+If a statement fails and your function catches the failure, PostgreSQL keeps nothing of the transaction, and its answer to `commit` is not an error. This package makes it one, so you never get the id of an order that isn't there. To go on after a failure, use a savepoint.
+
 | Function | Does |
 |---|---|
 | `db.transaction(work)` | As above. On a pool, the whole transaction runs on one borrowed connection. |
