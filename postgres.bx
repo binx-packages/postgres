@@ -464,6 +464,11 @@ type Conn {
       _ -> {}
     }
 
+    match self.tracer {
+      none -> return self.ask_now(sql, params, binary)
+      some(_) -> {}
+    }
+
     let t = self.trace_start(sql)
     let out = self.ask_now(sql, params, binary) catch e {
       self.trace_failed(t, e)
@@ -481,10 +486,8 @@ type Conn {
   */
   @sql(sql)
   private fn ask_now(self, sql: String, params: List[String?], binary: Bool) -> Outcome! {
-    let values = values_of(params)?
-
     if self.kept.len() == 0 {
-      return self.ask_once(sql, values)?.right()
+      return self.ask_once(sql, values_of(params)?)?.right()
     }
 
     let group = group_for(self.kept, sql)
@@ -492,10 +495,30 @@ type Conn {
     match group.receive_within(0).value() {
       some(k) -> kept = k
       // Another process that uses this connection has it right now.
-      none -> return self.ask_once(sql, values)?.right()
+      none -> return self.ask_once(sql, values_of(params)?)?.right()
     }
 
     let at = kept.find(sql)
+
+    // Most often it's known, and only the values go. (Looked at in its
+    // place: a plan taken out would be copied when the group goes back.)
+    if at >= 0 and kept.plans[at].end.len() > 0 {
+      let cols = kept.plans[at].cols
+      let question = asking(kept.plans[at].head, params, binary ? kept.plans[at].end : all_text(), binary ? cols.count : 0) catch e {
+        group.send(kept)
+        return e
+      }
+      group.send(kept)
+
+      self.link.send(question)
+      let out = self.outcome_of(binary ? cols.quickly() : cols)?
+      return out.problem.len() == 0 ? out : self.or_again(sql, values_of(params)?, out)
+    }
+
+    let values = values_of(params) catch e {
+      group.send(kept)
+      return e
+    }
     if at < 0 {
       // The first time.
       kept.add(sql, self.cfg.statement_cache / self.kept.len())
@@ -514,18 +537,8 @@ type Conn {
     }
     group.send(kept)
 
-    if plan.end.len() == 0 {
-      // It got its name in a run that failed: describe it now.
-      let out = self.ask_described(sql, plan.name, values)
-      return self.or_again(sql, values, out)
-    }
-
-    if binary {
-      self.link.send(bind_with(plan.name, values, plan.end, plan.cols.count))
-      return self.or_again(sql, values, self.outcome_of(plan.cols.quickly())?)
-    }
-    self.link.send(bind(plan.name, values) + run_it())
-    self.or_again(sql, values, self.outcome_of(plan.cols)?)
+    // It got its name in a run that failed: describe it now.
+    self.or_again(sql, values, self.ask_described(sql, plan.name, values)?)
   }
 
   // In one trip: Parse the SQL, Bind the values, Describe the columns,
@@ -940,20 +953,23 @@ type Conn {
     self.exec("select pg_notify($1, $2)", [channel, payload])
   }
 
-  // The listening process: waits on the connection and passes each
-  // NotificationResponse (A) on, looking twice a second whether it should
-  // stop.
+  // The listening process. Closing the channel, last of all, tells whoever
+  // reads it that nothing more will come.
   fn deliver(self, notes: Channel[Notification], quit: Channel[Int]) {
+    self.pass_on(notes, quit)
+    self.close()
+    notes.close()
+  }
+
+  // Waits on the connection and passes each NotificationResponse (A) on,
+  // looking twice a second whether it should stop.
+  private fn pass_on(self, notes: Channel[Notification], quit: Channel[Int]) {
     var buf = empty()
 
     while true {
       // Asked to stop?
       match quit.receive_within(0).value() {
-        some(_) -> {
-          self.close()
-          notes.close()
-          return
-        }
+        some(_) -> return
         none -> {}
       }
 
@@ -962,20 +978,13 @@ type Conn {
         continue
       }
 
-      // none: the server closed the connection. Closing the channel tells
-      // whoever reads it.
+      // none: the server closed the connection.
       match chunk {
-        none -> {
-          self.close()
-          notes.close()
-          return
-        }
+        none -> return
         some(c) -> buf = if buf.len() == 0 { c } else { buf + c }
       }
 
       let got = split(buf, []) catch bad {
-        self.close()
-        notes.close()
         return
       }
       buf = got.rest
@@ -1447,7 +1456,7 @@ type Statement {
       return Invalid("postgres: this statement takes {self.params} values, got {params.len()}")
     }
 
-    self.db.link.send(bind_with(self.name, values_of(params)?, self.end, self.cols.count))
+    self.db.link.send(asking(bind_head(self.name), params, self.end, self.cols.count)?)
 
     // No Describe: the columns are known since `prepare`.
     self.db.outcome(self.cols)
@@ -1772,6 +1781,9 @@ type Plan {
   name: String = ""
   cols: Columns = Columns(0, "".to_bytes(), false)
   end: Bytes = "".to_bytes()
+
+  // What a run starts with (see `bind_head`).
+  head: Bytes = "".to_bytes()
 }
 
 // A group of them. They're in groups because taking one out and putting it
@@ -1850,7 +1862,7 @@ private fn learned(group: Channel[Kept], sql: String, name: String, out: Outcome
         if not out.parsed {
           kept.plans[at] = Plan(sql)
         } else if out.problem.len() == 0 {
-          kept.plans[at] = Plan(sql, name, out.cols, out.cols.best_forms() + run_it())
+          kept.plans[at] = Plan(sql, name, out.cols, out.cols.best_forms() + run_it(), bind_head(name))
         }
       }
       group.send(kept)
@@ -1896,8 +1908,9 @@ private fn only(out: Outcome) -> Outcome! {
 /*
   The columns of an answer, packed in one piece of memory, since a connection
   keeps many and copies them often. 12 bytes for each: its type (4), the form
-  that's quickest to read (2: 1 for binary, where BinX reads that type's; 0
-  for text), and its name's length (2) and place (4). Then the names.
+  that's quickest to read (1: 1 for binary, where BinX reads that type's; 0
+  for text), after the first letter of its name (1), and the name's length (2)
+  and place (4). Then the names.
 */
 type Columns {
   count: Int
@@ -1932,11 +1945,30 @@ type Columns {
   // Where the column `name` is; -1 when there is none. (The last one, when
   // two have the same name, as in a `Row`.)
   fn place(self, name: String) -> Int {
+    // Every query that fills a type looks for each of its columns, so the
+    // first letter rules out most without looking further. (PostgreSQL has
+    // no column without a name.)
+    let first = name == "" ? -1 : name.byte(0)
     var at = self.count - 1
-    while at >= 0 and (self.data.uint16_be(12 * at + 6) != name.len() or self.name(at) != name) {
+    while at >= 0 {
+      if self.data.byte(12 * at + 4) == first and self.data.uint16_be(12 * at + 6) == name.len() and self.is_named(at, name) {
+        return at
+      }
       at -= 1
     }
-    at
+    -1
+  }
+
+  // Is `name`, as long as the name of column `i` and with the same first
+  // letter, that name? Compared where it is.
+  private fn is_named(self, i: Int, name: String) -> Bool {
+    let size = name.len()
+    let from = self.data.int32_be(12 * i + 8)
+    var k = 1
+    while k < size and self.data.byte(from + k) == name.byte(k) {
+      k += 1
+    }
+    k == size
   }
 
   // The same, for an answer that has them in the quickest form.
@@ -1949,7 +1981,7 @@ type Columns {
     var out = Writer()
     out.int16(self.count)
     for i in 0..self.count {
-      out.int16(self.data.int16_be(12 * i + 4))
+      out.int16(self.data.byte(12 * i + 5))
     }
     out.done()
   }
@@ -2051,7 +2083,7 @@ private fn xor(a: Bytes, b: Bytes) -> Bytes {
 // The values of a Bind message: all as text (format 0), NULL as length -1.
 private fn values_of(params: List[String?]) -> Bytes! {
   if params.len() > 65535 {
-    return Invalid("postgres: at most 65535 values in one statement, got {params.len()}")
+    return Invalid(too_many(params.len()))
   }
 
   var out = Writer()
@@ -2087,7 +2119,8 @@ private fn describe_columns(body: Bytes) -> Columns {
     at += 18
 
     head.int32(kind)
-    head.int16(if binary_type(kind) { 1 } else { 0 })
+    head.byte(name.len() > 0 ? name.byte(0) : 0)
+    head.byte(if binary_type(kind) { 1 } else { 0 })
     head.int16(name.len())
     head.int32(12 * count + names.data.len())
     names.text(name)
@@ -2100,6 +2133,52 @@ private fn describe_columns(body: Bytes) -> Columns {
 // Bind (B): the values of a statement, and its answer all as text.
 private fn bind(name: String, values: Bytes) -> Bytes {
   bind_with(name, values, int16(0), 0)
+}
+
+// How a Bind of the statement `name` starts, after its length: no portal's
+// name, the statement's, and every value as text.
+private fn bind_head(name: String) -> Bytes {
+  cstr("") + cstr(name) + int16(0)
+}
+
+// Bind for a statement the server keeps, and anything to send after it, in
+// one piece: what `bind_with(name, values_of(params), end, columns)` gives,
+// from its `bind_head`.
+private fn asking(head: Bytes, params: List[String?], end: Bytes, columns: Int) -> Bytes! {
+  if params.len() > 65535 {
+    return Invalid(too_many(params.len()))
+  }
+
+  var size = 4 + head.len() + 2 + 2 + 2 * columns
+  for p in params {
+    size += 4 + (p ?? "").len()
+  }
+
+  var out = Writer()
+  out.byte(66)
+  out.int32(size)
+  out.bytes(head)
+  out.int16(params.len())
+  for p in params {
+    match p {
+      none -> out.int32(-1)
+      some(v) -> {
+        out.int32(v.len())
+        out.text(v)
+      }
+    }
+  }
+  out.bytes(end)
+  out.done()
+}
+
+private fn too_many(n: Int) -> String {
+  "postgres: at most 65535 values in one statement, got {n}"
+}
+
+// What goes after the values for an answer all as text.
+private fn all_text() -> Bytes {
+  int16(0) + run_it()
 }
 
 // The same, with the forms of its `columns` columns already written, and
@@ -3268,14 +3347,8 @@ private fn usual_answer(buf: Bytes, cols: Columns) -> Outcome {
     return other
   }
 
-  var out = other
-  out.affected = number_before(buf, ready - 1)
-  out.parsed = true
-  out.state = buf.byte(end - 1)
-  if rows.at.len() > 0 {
-    out.blocks = [Block(cols, buf, rows.at)]
-  }
-  out
+  let blocks = if rows.at.len() > 0 { [Block(cols, buf, rows.at)] } else { [] }
+  Outcome(blocks, number_before(buf, ready - 1), cols, other.problem, true, buf.byte(end - 1))
 }
 
 // The number that ends at `end` (not included): 3 of "INSERT 0 3"; 0 when
