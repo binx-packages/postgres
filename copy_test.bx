@@ -111,10 +111,11 @@ fn test_listen_and_notify() -> ! {
   assert_eq(note.payload, "42")
   assert(note.pid > 0, "no sender pid")
 
-  // Inside a transaction: sent when it commits.
+  // Inside a transaction: sent when it commits. The silence lasts longer than
+  // the half second after which the listener looks whether it should stop.
   c.begin()
   c.notify("refunds", "7")
-  assert_eq((orders.notes.receive_within(300).value() ?? postgres.Notification("", "none yet", 0)).payload, "none yet")
+  assert_eq((orders.notes.receive_within(1200).value() ?? postgres.Notification("", "none yet", 0)).payload, "none yet")
   c.commit()
   assert_eq((orders.notes.receive_within(5000).value() ?? postgres.Notification("", "", 0)).payload, "7")
 
