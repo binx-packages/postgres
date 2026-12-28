@@ -5,7 +5,7 @@ import postgres
 import time
 
 fn db() -> postgres.Conn! {
-  postgres.connect("postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable")
+  postgres.connect("postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:25432/shop?sslmode=disable")
 }
 
 fn message(r: List[postgres.Row]!) -> String {

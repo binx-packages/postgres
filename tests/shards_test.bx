@@ -1,11 +1,11 @@
 // Several servers in one address, and shards. Run with ./test.sh: the
-// server on 127.0.0.1:55432, its standby on 55433.
+// server on 127.0.0.1:25432, its standby on 25433.
 
 import postgres
 
 let USER = "scram_user:p%40ss%3Aw%2Frd%20%C3%A9"
-let PRIMARY = "127.0.0.1:55432"
-let STANDBY = "127.0.0.1:55433"
+let PRIMARY = "127.0.0.1:25432"
+let STANDBY = "127.0.0.1:25433"
 
 fn standby_of(db: postgres.Conn) -> Bool! {
   db.one("select pg_is_in_recovery() as r", [])?.bool("r") ?? false

@@ -1,11 +1,11 @@
 // Tests against a real PostgreSQL: run them with ./test.sh, which starts one
-// in Docker on 127.0.0.1:55432.
+// in Docker on 127.0.0.1:25432.
 
 import net
 import postgres
 
 fn url(user: String, password: String, extra: String) -> String {
-  "postgres://{user}:{password}@127.0.0.1:55432/shop{extra}"
+  "postgres://{user}:{password}@127.0.0.1:25432/shop{extra}"
 }
 
 fn connected(u: String) -> String {
@@ -65,20 +65,20 @@ fn test_every_login_method() {
   assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslmode=disable")), "scram_user tls=false")
   assert_eq(connected(url("md5_user", "md5%20secret", "?sslmode=disable")), "md5_user tls=false")
   assert_eq(connected(url("clear_user", "clear%20secret", "?sslmode=disable")), "clear_user tls=false")
-  assert_eq(connected("postgres://trust_user@127.0.0.1:55432/shop?sslmode=disable"), "trust_user tls=false")
+  assert_eq(connected("postgres://trust_user@127.0.0.1:25432/shop?sslmode=disable"), "trust_user tls=false")
   assert_eq(connected(url("tls_only", "tls%20secret", "?sslmode=require{ca}")), "tls_only tls=true")
   assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslrootcert=tests/data/ca.pem")), "scram_user tls=true")
   assert_eq(connected(url("tls_only", "tls%20secret", "?sslmode=verify-full{ca}")), "tls_only tls=true")
-  assert_eq(connected("postgresql://trust_user@[::1]:55432/shop?sslmode=disable").starts_with("trust_user") or connected("postgresql://trust_user@[::1]:55432/shop?sslmode=disable").contains("connection refused"), true)
+  assert_eq(connected("postgresql://trust_user@[::1]:25432/shop?sslmode=disable").starts_with("trust_user") or connected("postgresql://trust_user@[::1]:25432/shop?sslmode=disable").contains("connection refused"), true)
 }
 
 fn test_login_failures() {
   assert_eq(connected(url("scram_user", "wrong", "?sslmode=disable")), "postgres: password authentication failed for user \"scram_user\" [28P01]")
   assert_eq(connected(url("md5_user", "wrong", "?sslmode=disable")), "postgres: password authentication failed for user \"md5_user\" [28P01]")
   assert_eq(connected(url("clear_user", "wrong", "?sslmode=disable")), "postgres: password authentication failed for user \"clear_user\" [28P01]")
-  assert_eq(connected("postgres://scram_user@127.0.0.1:55432/shop?sslmode=disable"), "postgres: the server asks scram_user's password, and the address has none (postgres://user:password@...)")
+  assert_eq(connected("postgres://scram_user@127.0.0.1:25432/shop?sslmode=disable"), "postgres: the server asks scram_user's password, and the address has none (postgres://user:password@...)")
   assert_eq(connected(url("tls_only", "tls%20secret", "?sslmode=disable")), "postgres: pg_hba.conf rejects connection for host \"192.168.65.1\", user \"tls_only\", database \"shop\", no encryption [28000]".replace("192.168.65.1", host_seen()))
-  assert_eq(connected("postgres://trust_user@127.0.0.1:55432/nowhere?sslmode=disable"), "postgres: database \"nowhere\" does not exist [3D000]")
+  assert_eq(connected("postgres://trust_user@127.0.0.1:25432/nowhere?sslmode=disable"), "postgres: database \"nowhere\" does not exist [3D000]")
   assert_eq(connected("postgres://trust_user@127.0.0.1:1/shop"), "postgres: could not connect to 127.0.0.1:1: connection refused (nothing is listening on that port)")
 }
 
@@ -112,11 +112,11 @@ fn test_addresses() {
   // Defaults: localhost, port 5432, the database named after the user.
   assert_eq(connected("postgres://a@nowhere.invalid/shop").contains("nowhere.invalid:5432"), true)
   assert_eq(connected("postgres://trust_user@:1?sslmode=disable"), "postgres: could not connect to localhost:1: connection refused (nothing is listening on that port)")
-  assert_eq(connected("postgres://trust_user:@127.0.0.1:55432?sslmode=disable"), "postgres: database \"trust_user\" does not exist [3D000]")
+  assert_eq(connected("postgres://trust_user:@127.0.0.1:25432?sslmode=disable"), "postgres: database \"trust_user\" does not exist [3D000]")
   // Escapes that aren't %XX stay as they are.
-  assert_eq(connected("postgres://trust_user@127.0.0.1:55432/sh%zzop%?sslmode=disable"), "postgres: database \"sh%zzop%\" does not exist [3D000]")
-  assert_eq(connected("postgres://trust_user@127.0.0.1:55432/%FF?sslmode=disable"), "postgres: database \"%FF\" does not exist [3D000]")
-  assert_eq(connected("postgres://trust_user@127.0.0.1:55432/caf%c3%a9?sslmode=disable"), "postgres: database \"café\" does not exist [3D000]")
+  assert_eq(connected("postgres://trust_user@127.0.0.1:25432/sh%zzop%?sslmode=disable"), "postgres: database \"sh%zzop%\" does not exist [3D000]")
+  assert_eq(connected("postgres://trust_user@127.0.0.1:25432/%FF?sslmode=disable"), "postgres: database \"%FF\" does not exist [3D000]")
+  assert_eq(connected("postgres://trust_user@127.0.0.1:25432/caf%c3%a9?sslmode=disable"), "postgres: database \"café\" does not exist [3D000]")
 }
 
 // search_path in the address: names are looked up in those schemas.

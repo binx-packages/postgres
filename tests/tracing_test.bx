@@ -6,7 +6,7 @@ import postgres
 import process
 
 fn url() -> String {
-  "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable"
+  "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:25432/shop?sslmode=disable"
 }
 
 // ------------------------------------------------------------ a tracer that writes down
@@ -61,7 +61,7 @@ fn connect() -> postgres.Conn {
 }
 
 fn attrs(op: String, sql: String) -> String {
-  "db.system.name|postgresql|db.namespace|shop|db.operation.name|{op}|db.query.text|{sql}|server.address|127.0.0.1|server.port|55432"
+  "db.system.name|postgresql|db.namespace|shop|db.operation.name|{op}|db.query.text|{sql}|server.address|127.0.0.1|server.port|25432"
 }
 
 // ------------------------------------------------------------ statements

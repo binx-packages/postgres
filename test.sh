@@ -4,9 +4,9 @@
 #
 # PostgreSQL 17 by default; another version with PG_VERSION=15 ./test.sh,
 # and every supported version, one after the other, with ./test.sh --all.
-# The server listens on 127.0.0.1:55432, with TLS (tests/data's certificates)
+# The server listens on 127.0.0.1:25432, with TLS (tests/data's certificates)
 # and one user per login method (tests/data/init.sql, tests/data/pg_hba.conf).
-# A standby streaming from it listens on 127.0.0.1:55433.
+# A standby streaming from it listens on 127.0.0.1:25433.
 set -eu
 cd "$(dirname "$0")"
 
@@ -28,7 +28,7 @@ net=binx-postgres-net
 docker rm -fv "$name" "$standby" >/dev/null 2>&1 || true
 docker network rm "$net" >/dev/null 2>&1 || true
 docker network create "$net" >/dev/null
-docker run -d --name "$name" --network "$net" -p 127.0.0.1:55432:5432 \
+docker run -d --name "$name" --network "$net" -p 127.0.0.1:25432:5432 \
   -e POSTGRES_PASSWORD=admin -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
   -v "$PWD/tests/data:/testdata:ro" "postgres:$version-alpine" \
   sh -c 'cp /testdata/server.pem /testdata/server.key /testdata/ca.pem /tmp/ \
@@ -44,7 +44,7 @@ until docker exec "$name" pg_isready -q -h 127.0.0.1 -U postgres 2>/dev/null && 
   sleep 0.5
 done
 # The standby: a copy of the server, then following it.
-docker run -d --name "$standby" --network "$net" -p 127.0.0.1:55433:5432 --user postgres \
+docker run -d --name "$standby" --network "$net" -p 127.0.0.1:25433:5432 --user postgres \
   -e PGPASSWORD="replica secret" -v "$PWD/tests/data:/testdata:ro" "postgres:$version-alpine" \
   sh -c "until pg_basebackup -h $name -U replicator -D /tmp/standby -R -X stream; do rm -rf /tmp/standby; sleep 1; done \
     && chmod 700 /tmp/standby && exec postgres -D /tmp/standby -c hba_file=/testdata/pg_hba.conf" >/dev/null
@@ -59,7 +59,7 @@ binx test --coverage --min 100 "$@"
 # The example program runs too, against the same server.
 if [ "$#" -eq 0 ]; then
   echo "examples/cities.bx"
-  out=$(cd examples && DATABASE_URL="postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable" binx run cities.bx)
+  out=$(cd examples && DATABASE_URL="postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:25432/shop?sslmode=disable" binx run cities.bx)
   echo "$out" | sed 's/^/  /'
   echo "$out" | tail -1 | grep -qx "done"
 fi

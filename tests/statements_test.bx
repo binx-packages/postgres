@@ -6,7 +6,7 @@
 import postgres
 import time
 
-let AT = "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable"
+let AT = "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:25432/shop?sslmode=disable"
 
 let KEPT = "select statement from pg_prepared_statements where name like 'binx_%' order by prepare_time, name"
 

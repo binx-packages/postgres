@@ -7,7 +7,7 @@ import process
 import time
 
 fn url() -> String {
-  "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:55432/shop?sslmode=disable"
+  "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:25432/shop?sslmode=disable"
 }
 
 fn message(r: Int!) -> String {
@@ -291,7 +291,7 @@ fn test_a_stopped_process_doesnt_take_the_pools_connection() -> ! {
 }
 
 fn test_a_stopped_process_doesnt_take_the_pools_tls_connection() -> ! {
-  stopped_after_use("postgres://tls_only:tls%20secret@127.0.0.1:55432/shop?sslmode=require&sslrootcert=tests/data/ca.pem")
+  stopped_after_use("postgres://tls_only:tls%20secret@127.0.0.1:25432/shop?sslmode=require&sslrootcert=tests/data/ca.pem")
 }
 
 fn stopped_after_use(address: String) -> ! {
@@ -342,7 +342,7 @@ private fn pass(from: net.Conn, to: net.Conn, sent: Channel[Int]) {
 // Stands between a client and the server, for one connection.
 private fn between(l: net.Listener, asked: Channel[Int], answered: Channel[Int]) {
   let near = l.accept() ?? panic("no client")
-  let far = net.connect("127.0.0.1", 55432) catch e {
+  let far = net.connect("127.0.0.1", 25432) catch e {
     panic(e.message)
   }
   let back = spawn pass(far, near, answered)
@@ -369,7 +369,7 @@ fn test_a_pooled_query_is_one_trip() -> ! {
   let l = net.listen(0) ?? panic("no free port")
   let asked: Channel[Int] = channel()
   spawn between(l, asked, channel())
-  let db = postgres.pool(url().replace("55432", "{l.port}"), 1)
+  let db = postgres.pool(url().replace("25432", "{l.port}"), 1)
 
   // The second time, the server keeps the statement; from then on only the
   // values go.
