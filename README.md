@@ -98,7 +98,7 @@ A setting the package doesn't know is refused, with the list of the ones it know
 | Function | Gives |
 |---|---|
 | `db.server_version()` | The server's version, as it says it: `"17.2"`, `"16.6 (Debian 16.6-1)"`. |
-| `db.status()` | `"idle"`, `"transaction"` (inside one) or `"failed"` (inside one where a statement failed: only `rollback` works). |
+| `db.status()` | `postgres.Idle`, `postgres.InTransaction` or `postgres.FailedTransaction` (inside one where a statement failed: only `rollback` works). |
 | `db.close()` | Closes the connection. Using it afterwards fails with `Unavailable` ("the connection is closed"). |
 
 ## Queries
@@ -174,7 +174,7 @@ If a statement fails and your function catches the failure, PostgreSQL keeps not
 | Function | Does |
 |---|---|
 | `db.transaction(work)` | As above. On a pool, the whole transaction runs on one borrowed connection. |
-| `db.transaction_with(isolation, work)` | The same at an isolation level: `"read committed"` (the default), `"repeatable read"` or `"serializable"`. Under the last two, a transaction that clashes with another fails with `Conflict` (SQLSTATE 40001): run it again. |
+| `db.transaction_with(isolation, work)` | The same at an isolation level: `postgres.ReadCommitted` (the default), `postgres.RepeatableRead` or `postgres.Serializable`. Under the last two, a transaction that clashes with another fails with `Conflict` (SQLSTATE 40001): run it again. |
 | `db.begin()`, `db.commit()`, `db.rollback()` | The same by hand. |
 | `db.savepoint(name)`, `db.rollback_to(name)`, `db.release_savepoint(name)` | A point inside a transaction to roll back to. |
 
@@ -216,6 +216,8 @@ for request in requests {
 - A connection that comes back broken is closed and replaced. One left inside a transaction is rolled back. One held by a process that crashes is closed. No connection is ever lost.
 - The first connection opens at once, so a wrong address or password fails at `pool(...)`. The others open when they're needed.
 - `db.acquire()` takes one connection for yourself: for a prepared statement, a cancel, or several calls in a row on the same connection. `close()` gives it back.
+- A connection that the server closed while it rested (a restart, a limit on idle ones) is replaced before it's lent: the query that comes never knows. Looking costs about a microsecond, and no trip to the server.
+- A query on the pool is one trip to the server, as on a connection of its own. Give a connection back inside a transaction, and the pool rolls it back.
 - `db.close()` on the pool closes all of its connections. Processes still waiting for one get `Unavailable` ("the pool is closed").
 
 Without a pool, a connection serves one process at a time: give each process its own, or use a pool.

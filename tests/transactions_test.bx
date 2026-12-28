@@ -49,10 +49,10 @@ fn outcome(r: !) -> String {
 fn test_begin_commit_and_rollback() -> ! {
   let c = db()
   c.run("drop table if exists tx_a; create table tx_a (n int)")
-  assert_eq(c.status(), "idle")
+  assert_eq(c.status(), postgres.Idle)
 
   c.begin()
-  assert_eq(c.status(), "transaction")
+  assert_eq(c.status(), postgres.InTransaction)
   c.exec("insert into tx_a values (1)", [])
   c.rollback()
   assert_eq(count(c, "tx_a"), 0)
@@ -65,9 +65,9 @@ fn test_begin_commit_and_rollback() -> ! {
   // A failed statement leaves the transaction failed: only rollback works.
   c.begin()
   assert_eq(kind_of(c.run("select 1/0")), "Invalid")
-  assert_eq(c.status(), "failed")
+  assert_eq(c.status(), postgres.FailedTransaction)
   c.rollback()
-  assert_eq(c.status(), "idle")
+  assert_eq(c.status(), postgres.Idle)
 
   c.run("drop table tx_a")
   c.close()
@@ -131,15 +131,20 @@ fn test_a_transaction_commits_or_rolls_back_as_a_whole() -> ! {
   // and the failure keeps its kind (a value the column refuses).
   assert_eq(outcome(move_money(c, 5000)).starts_with("Invalid: postgres: new row for relation \"accounts\" violates check constraint"), true)
   assert_eq(balances(c), "700 300")
-  assert_eq(c.status(), "idle")
+  assert_eq(c.status(), postgres.Idle)
 
   // At an isolation level.
-  c.transaction_with("serializable", fn(tx) -> ! {
+  c.transaction_with(postgres.Serializable, fn(tx) -> ! {
     tx.exec("update accounts set cents = 0 where id = 2", [])
   })
   assert_eq(balances(c), "700 0")
 
-  assert_eq(outcome(c.transaction_with("sloppy", fn(tx) -> ! { tx.run("select 1") })), "Invalid: postgres: the isolation level is \"read committed\", \"repeatable read\" or \"serializable\", not \"sloppy\"")
+  for level in postgres.Isolation.all() {
+    let shown = c.transaction_with(level, fn(tx) -> String! {
+      tx.one("show transaction_isolation", []).string("transaction_isolation") ?? ""
+    })
+    assert_eq(shown, level.text())
+  }
 
   c.run("drop table accounts")
   c.close()
@@ -161,7 +166,7 @@ fn test_a_transaction_gives_a_value() -> ! {
     })
     assert_eq(id, 1)
 
-    let order = c.transaction_with("serializable", fn(tx) -> Placed! {
+    let order = c.transaction_with(postgres.Serializable, fn(tx) -> Placed! {
       let row = tx.one("insert into placed (city) values ('Gatineau') returning id, city", [])
       Placed(row.int("id") ?? 0, row.string("city") ?? "")
     })
@@ -197,7 +202,7 @@ fn test_a_commit_that_undoes_everything_fails() -> ! {
     }
     assert_eq(count(c, "hidden"), 0)
     assert_eq(id, -1)
-    assert_eq(c.status(), "idle")
+    assert_eq(c.status(), postgres.Idle)
 
     // With a savepoint, the rest is kept.
     let kept = c.transaction(fn(tx) -> Int! {
@@ -224,7 +229,7 @@ fn test_commit_by_hand_says_so_too() -> ! {
     0
   }
   assert_eq(outcome(c.commit()), "Failed: postgres: the commit undid the transaction: a statement in it had failed, and its failure was caught")
-  assert_eq(c.status(), "idle")
+  assert_eq(c.status(), postgres.Idle)
   c.close()
 }
 
