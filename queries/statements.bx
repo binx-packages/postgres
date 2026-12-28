@@ -1,0 +1,129 @@
+/*
+  Prepared statements: once on the server, run many times.
+*/
+
+import crypto
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.server_errors.{raise}
+import connection.wire.{cstr, empty, int16, message, octets, sync}
+import queries.answers.{Outcome}
+import queries.binding.{asking, bind_head, closed, run_it}
+import rows.blocks.{Block}
+import rows.columns.{Columns, describe_columns, no_columns}
+import rows.rows.{Row}
+
+extend Conn {
+  /*
+    Prepares `sql` once on the server, to run many times with different
+    values: faster for a statement that runs often, and its results come in
+    binary where BinX reads that type's binary form (numbers, booleans,
+    bytea, uuid, dates and timestamps).
+
+      let find = db.prepare("select name from users where id = $1")
+      for id in ids {
+        print(find.fetch(["{id}"])[0].string("name") ?? "?")
+      }
+      find.release()
+
+    A statement belongs to the connection that prepared it: on a pool, take
+    one with `acquire` first.
+  */
+  @sql(sql)
+  fn prepare(self, sql: String) -> Statement! {
+    match self.link {
+      Pooled(_) -> return Invalid("postgres: a statement belongs to one connection: prepare it on db.acquire(), not on the pool")
+      _ -> {}
+    }
+
+    let name = "binx_{crypto.random_bytes(8).hex()}"
+
+    // Parse it under its name, and Describe it: what it takes and gives.
+    let parse = message(80, cstr(name) + cstr(sql) + int16(0))
+    let describe = message(68, octets([83]) + cstr(name))
+
+    self.link.send(parse + describe + sync(), after(self.cfg.timeout))
+
+    let batch = self.link.receive(empty(), [90], after(self.cfg.timeout), self.key_of())
+
+    var params = 0
+    var cols = no_columns()
+
+    for m in batch.msgs {
+      if m.kind == 69 {
+        raise(m.body)
+      }
+
+      // ParameterDescription (t): how many values. RowDescription (T): what
+      // comes back (NoData, n, when nothing does).
+      if m.kind == 116 {
+        params = m.body.int16_be(0)
+      }
+      if m.kind == 84 {
+        cols = describe_columns(m.body)
+      }
+    }
+
+    Statement(self, name, sql, params, cols.quickly(), cols.best_forms() + run_it())
+  }
+}
+
+// A statement prepared once on the server, to run many times.
+type Statement {
+  db: Conn
+  name: String
+  sql: String
+
+  // How many values it takes ($1, $2, ...), and the columns it gives.
+  params: Int
+  // (Binary where BinX reads that type's binary form, text for the rest.)
+  cols: Columns
+
+  // What a run sends after the values.
+  end: Bytes
+
+  // Runs the statement with these values, and gives its rows.
+  @fills(blocks)
+  fn fetch(self, params: List[String?]) -> List[Row]! {
+    self.run_statement(params)?.rows()
+  }
+
+  // The same, as the server sent them, to fill a type of yours.
+  fn blocks(self, params: List[String?]) -> List[Block]! {
+    self.run_statement(params)?.blocks
+  }
+
+  // Runs the statement with these values, and gives how many rows it changed.
+  fn apply(self, params: List[String?]) -> Int! {
+    self.run_statement(params)?.affected
+  }
+
+  fn run_statement(self, params: List[String?]) -> Outcome! {
+    let t = self.db.trace_start(self.sql)
+    let out = self.run_statement_now(params) catch e {
+      self.db.trace_failed(t, e)
+      return e
+    }
+    self.db.trace_done(t, out.count())
+    out
+  }
+
+  fn run_statement_now(self, params: List[String?]) -> Outcome! {
+    if params.len() != self.params {
+      return Invalid("postgres: this statement takes {self.params} values, got {params.len()}")
+    }
+
+    self.db.link.send(asking(bind_head(self.name), params, self.end, self.cols.count)?, after(self.db.cfg.timeout))
+
+    // No Describe: the columns are known since `prepare`.
+    self.db.outcome(self.cols)
+  }
+
+  // Frees the statement on the server.
+  fn release(self) -> ! {
+    // Close (C) a Statement (S), by name.
+    self.db.link.send(closed([self.name]) + sync(), after(self.db.cfg.timeout))
+
+    let _ = self.db.outcome(no_columns())?
+  }
+}

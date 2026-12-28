@@ -1,0 +1,207 @@
+/*
+  Logging in: the startup message, then the password in the form the
+  server asks for (SCRAM-SHA-256, MD5 or clear text).
+*/
+
+import base64
+import crypto
+import connection.connections.{Conn}
+import connection.links.{Link}
+import connection.server_errors.{raise}
+import connection.settings.{Config}
+import connection.wire.{cstr, cstring, empty, int32, message, octets, zero}
+import queries.kept.{nothing_kept}
+
+extend Link {
+  // The startup message, then the login, until the server is ready.
+  // All of it by `deadline` (0: no limit).
+  fn startup(self, cfg: Config, deadline: Int) -> Conn! {
+    var params = cstr("user") + cstr(cfg.user) + cstr("database") + cstr(cfg.database)
+    params = params + cstr("client_encoding") + cstr("UTF8")
+    params = params + cstr("application_name") + cstr(cfg.application)
+    if cfg.search_path != "" {
+      params = params + cstr("search_path") + cstr(cfg.search_path)
+    }
+
+    // Times always come back in UTC, so reading them never depends on the
+    // server's settings.
+    params = params + cstr("TimeZone") + cstr("UTC")
+
+    if cfg.statement_timeout > 0 {
+      params = params + cstr("statement_timeout") + cstr("{cfg.statement_timeout}")
+    }
+
+    // Protocol 3.0 (196608), then the settings, ended by an empty name.
+    // Every PostgreSQL since 7.4 (2003) speaks 3.0, and newer ones keep it.
+    let body = int32(196608) + params + zero()
+
+    // A failed send shows up as a closed connection when the answer is read.
+    self.send(int32(body.len() + 4) + body, deadline) catch unsent {}
+
+    var rest = empty()
+    var first = ""
+    var auth = ""
+    var salted = empty()
+
+    while true {
+      let batch = self.receive(rest, [82, 69], deadline, none) catch e {
+        self.shut()
+        return e
+      }
+      rest = batch.rest
+      let m = batch.msgs[batch.msgs.len() - 1]
+
+      if m.kind == 69 {
+        self.shut()
+        raise(m.body)
+      }
+
+      let code = m.body.int32_be(0)
+
+      // 0: logged in. Wait until the server is ready, keeping what it says
+      // on the way: its version (ParameterStatus, "S") and the key for
+      // cancel requests (BackendKeyData, "K").
+      if code == 0 {
+        let ready = self.receive(rest, [90, 69], deadline, none) catch e {
+          self.shut()
+          return e
+        }
+
+        var pid = 0
+        var key = 0
+        var version = ""
+
+        for r in ready.msgs {
+          if r.kind == 69 {
+            self.shut()
+            raise(r.body)
+          }
+          if r.kind == 75 {
+            pid = r.body.int32_be(0)
+            key = r.body.int32_be(4)
+          }
+          if r.kind == 83 and cstring(r.body, 0) == "server_version" {
+            version = cstring(r.body, 15)
+          }
+        }
+
+        return Conn(self, cfg, pid, key, version, -1, none, false, none, nothing_kept(cfg.statement_cache))
+      }
+
+      // Every other code asks for the password, in one form or another.
+      if code == 3 or code == 5 or code == 10 {
+        if cfg.password == "" {
+          self.shut()
+          return Unauthorized("postgres: the server asks {cfg.user}'s password, and the address has none (postgres://user:password@...)")
+        }
+      }
+
+      var reply = empty()
+
+      if code == 3 {
+        // Clear text, for servers set up that way (inside TLS, hopefully).
+        reply = cstr(cfg.password)
+
+      } else if code == 5 {
+        // MD5: an old method, kept for old servers.
+        let inner = crypto.md5((cfg.password + cfg.user).to_bytes()).hex()
+        reply = cstr("md5" + crypto.md5(inner.to_bytes() + m.body.slice(4, 8)).hex())
+
+      } else if code == 10 {
+        // SCRAM-SHA-256 (RFC 5802, 7677): the password itself never travels.
+        let offered = mechanisms(m.body)
+        if not has_text(offered, "SCRAM-SHA-256") {
+          self.shut()
+          return Unauthorized("postgres: the server offers no login method BinX knows ({offered.join(", ")})")
+        }
+
+        first = "n=,r={base64.encode(crypto.random_bytes(18))}"
+        let msg = "n,,{first}"
+        reply = cstr("SCRAM-SHA-256") + int32(msg.len()) + msg.to_bytes()
+
+      } else if code == 11 {
+        // The server's challenge: its nonce (ours, extended), the salt, and
+        // how many rounds to hash the password.
+        let server_first = m.body.slice(4, m.body.len()).to_string() ?? ""
+        let nonce = attribute(server_first, "r")
+        let salt = base64.decode(attribute(server_first, "s"))
+        let rounds = attribute(server_first, "i").to_int() ?? 0
+
+        let ours = attribute(first, "r")
+        if not nonce.starts_with(ours) or nonce.len() <= ours.len() or rounds < 1 {
+          self.shut()
+          return Unauthorized("postgres: the server's SCRAM answer is not valid")
+        }
+
+        salted = crypto.pbkdf2_sha256(cfg.password.to_bytes(), salt ?? empty(), rounds, 32)
+        let client_key = crypto.hmac_sha256(salted, "Client Key".to_bytes())
+        let stored = crypto.sha256(client_key)
+
+        let without_proof = "c=biws,r={nonce}"
+        auth = "{first},{server_first},{without_proof}"
+        let signature = crypto.hmac_sha256(stored, auth.to_bytes())
+
+        reply = "{without_proof},p={base64.encode(xor(client_key, signature))}".to_bytes()
+
+      } else if code == 12 {
+        // The server proves it knows the password too: an impostor can't.
+        let server_final = m.body.slice(4, m.body.len()).to_string() ?? ""
+        let server_key = crypto.hmac_sha256(salted, "Server Key".to_bytes())
+        let expected = crypto.hmac_sha256(server_key, auth.to_bytes())
+
+        if not crypto.equal(base64.decode(attribute(server_final, "v")) ?? empty(), expected) {
+          self.shut()
+          return Unauthorized("postgres: the server couldn't prove it knows the password: it may not be the real server")
+        }
+        continue
+
+      } else {
+        self.shut()
+        return Unauthorized("postgres: the server asks for a login method BinX doesn't support (code {code}): use scram-sha-256, md5 or password in pg_hba.conf")
+      }
+
+      self.send(message(112, reply), deadline) catch unsent {}
+    }
+  }
+}
+
+// The SASL mechanisms the server offers.
+private fn mechanisms(body: Bytes) -> List[String] {
+  var names: List[String] = []
+  var at = 4
+
+  while at < body.len() and body.byte(at) != 0 {
+    let name = cstring(body, at)
+    names.push(name)
+    at += name.len() + 1
+  }
+
+  names
+}
+
+private fn has_text(xs: List[String], x: String) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}
+
+// The value of `key` in a SCRAM message: "r=abc,s=xyz,i=4096".
+private fn attribute(text: String, key: String) -> String {
+  for part in text.split(",") {
+    if part.starts_with("{key}=") {
+      return part.slice(key.len() + 1, part.len())
+    }
+  }
+  ""
+}
+
+private fn xor(a: Bytes, b: Bytes) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..a.len() {
+    out.push(a.byte(i) ^ b.byte(i))
+  }
+  octets(out)
+}

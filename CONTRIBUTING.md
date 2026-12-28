@@ -6,6 +6,12 @@ Thanks for helping! postgres is BinX's PostgreSQL client.
 
 Questions and open-ended ideas go to the [discussions board](https://github.com/orgs/binx-lang/discussions), shared by every BinX repository. For a bug or a concrete change, use the issue forms: they ask for what's needed to act on it (the smallest example, `binx --version`, your system). Search the issues first; it may already be there. A security problem goes to GitHub's private [Report a vulnerability](https://github.com/binx-packages/postgres/security/advisories/new) form, never a public issue.
 
+## Where things are
+
+`postgres.bx` is only the door: the `export` lines of what people use, and what each folder holds. The code is in the folders, named by topic, and [mysql](https://github.com/binx-packages/mysql) has the same ones. A new thing a connection does goes in the file of its topic (`queries/copying.bx`, `queries/transactions.bx`...), inside `extend Conn { ... }`: it's then a function of every connection. A new topic is a new file, which `connection/connections.bx` imports. A type people get back, or a function that isn't a connection's, gets its name in the door.
+
+Two things stay in `connection/connections.bx`, beside `Conn` itself, because the compiler looks for them there: `query` and `one` with the `blocks` and `one_block` that fill a type, and the functions that write a value for the SQL (`array`, `bytea`, `time_text`).
+
 ## Pull requests
 
 Every change comes with a test, and `./test.sh` passes (it starts PostgreSQL 17 in Docker and runs the tests against it). Format with `binx fmt`, and say what changed in the README.

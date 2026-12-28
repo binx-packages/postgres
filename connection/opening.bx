@@ -1,0 +1,153 @@
+/*
+  Opening a connection: which server of the address, TCP, TLS, then the
+  login.
+*/
+
+import math
+import net
+import time
+import tls
+import connection.addresses.{Place}
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.settings.{Config}
+import connection.wire.{empty, int32}
+import connection.{links}
+
+extend Config {
+  /*
+    A connection to the first server in the address that answers and is of
+    the kind asked for. Tried in order (or in a random one with
+    load_balance_hosts=random); with prefer-standby, standbys first, then
+    any server.
+  */
+  fn open(self) -> Conn! {
+    if self.hosts.len() <= 1 and self.session == "any" {
+      return self.open_one()
+    }
+
+    var order = self.hosts
+    if self.balance {
+      order = shuffled(order)
+    }
+    let passes = if self.session == "prefer-standby" { ["standby", "any"] } else { [self.session] }
+
+    var why = ""
+    for want in passes {
+      for p in order {
+        var c = self
+        c.host = p.host
+        c.port = p.port
+
+        let conn = c.open_one() catch e {
+          why = e.message
+          continue
+        }
+        if server_is(conn, want) {
+          return conn
+        }
+        conn.close()
+        why = "postgres: {p.host}:{p.port} isn't {kind_name(want)}"
+      }
+    }
+
+    Unavailable("postgres: no server in the address will do (target_session_attrs={self.session}): {why}")
+  }
+
+  // One server: `host` and `port`.
+  fn open_one(self) -> Conn! {
+    // connect_timeout covers all of it: connecting, TLS and the login.
+    let deadline = after(self.connect_timeout)
+    let tcp = self.reach()
+
+    if self.ssl == "disable" {
+      return links.Plain(tcp).startup(self, deadline)
+    }
+
+    // Ask for TLS first (SSLRequest). The answer is exactly one byte:
+    // anything sent with it would come from before the encryption, so it's
+    // refused, as libpq does since CVE-2021-23222.
+    let asked = tcp.write_bytes(int32(8) + int32(80877103))
+    let heard = if asked { links.Plain(tcp).recv(deadline) catch late { none } } else { none }
+    let answer = heard ?? empty()
+
+    if answer.len() != 1 {
+      tcp.close()
+      return Unavailable("postgres: the server at {self.host}:{self.port} didn't answer the TLS request as PostgreSQL does")
+    }
+
+    // "S": the server speaks TLS.
+    if answer.byte(0) == 83 {
+      // Without a limit of its own, a handshake still ends after a minute.
+      let limit = if deadline > 0 { deadline } else { time.now_ms() + 60_000 }
+      let secured = tls.upgrade_using(tcp, self.host, tls.Client(self.ca, "", "", []), limit) catch e {
+        return Unavailable("postgres: {e.message}")
+      }
+      return links.Secure(secured).startup(self, deadline)
+    }
+
+    if self.ssl == "require" {
+      tcp.close()
+      return Unavailable("postgres: the server at {self.host}:{self.port} doesn't accept TLS, and sslmode=require asks for it")
+    }
+
+    links.Plain(tcp).startup(self, deadline)
+  }
+
+  // The TCP connection, within connect_timeout when there is one.
+  fn reach(self) -> net.Conn! {
+    if self.connect_timeout > 0 {
+      return net.connect_within(self.host, self.port, self.connect_timeout) catch e {
+        return Unavailable("postgres: {e.message}")
+      }
+    }
+
+    net.connect(self.host, self.port) catch e {
+      return Unavailable("postgres: {e.message}")
+    }
+  }
+}
+
+// The servers in a random order.
+private fn shuffled(xs: List[Place]) -> List[Place] {
+  var out = xs
+  var i = out.len() - 1
+  while i > 0 {
+    let j = math.random_int(0, i)
+    let t = out[i]
+    out[i] = out[j]
+    out[j] = t
+    i -= 1
+  }
+  out
+}
+
+// Is this server of the kind asked for (target_session_attrs)? A server
+// that can't say isn't.
+private fn server_is(conn: Conn, want: String) -> Bool {
+  if want == "any" {
+    return true
+  }
+  match conn.one("select pg_catalog.pg_is_in_recovery() as standby, pg_catalog.current_setting('transaction_read_only') as ro", []) {
+    err(e) -> false
+    ok(r) -> {
+      let standby = r.bool("standby") ?? false
+      let read_only = (r.string("ro") ?? "") == "on"
+      match want {
+        "read-write" -> not read_only
+        "read-only" -> read_only
+        "primary" -> not standby
+        _ -> standby
+      }
+    }
+  }
+}
+
+private fn kind_name(want: String) -> String {
+  match want {
+    "read-write" -> "accepting writes"
+    "read-only" -> "read-only"
+    "primary" -> "a primary"
+    _ -> "a standby"
+  }
+}

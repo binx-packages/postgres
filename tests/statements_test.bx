@@ -5,6 +5,9 @@
 
 import postgres
 import time
+import connection.{server_errors, wire}
+import queries.{answers, kept}
+import rows.{columns}
 
 let AT = "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:25432/shop?sslmode=disable"
 
@@ -172,11 +175,11 @@ fn test_two_processes_at_the_same_moment() -> ! {
 
   // Someone else has the group: the query runs without it, and leaves
   // nothing behind in it.
-  let group = postgres.group_for(db.kept, q)
+  let group = kept.group_for(db.kept, q)
   let held = group.receive() ?? postgres.Kept()
   assert_eq(db.one(q, ["9"]).int("n") ?? -9, 9)
-  postgres.learned(group, q, "x", postgres.Outcome([], 0, postgres.no_columns(), "".to_bytes(), true, 73))
-  postgres.forget(group, q, true)
+  kept.learned(group, q, "x", postgres.Outcome([], 0, columns.no_columns(), "".to_bytes(), true, 73))
+  kept.forget(group, q, true)
   match group.receive_within(0).value() {
     none -> {}
     some(_) -> panic("the group should be taken")
@@ -186,8 +189,8 @@ fn test_two_processes_at_the_same_moment() -> ! {
 
   // Forgotten meanwhile: nothing to learn.
   let other = "select 1 as other"
-  postgres.learned(group, other, "x", postgres.Outcome([], 0, postgres.no_columns(), "".to_bytes(), true, 73))
-  postgres.forget(group, other, true)
+  kept.learned(group, other, "x", postgres.Outcome([], 0, columns.no_columns(), "".to_bytes(), true, 73))
+  kept.forget(group, other, true)
   assert_eq((group.receive() ?? postgres.Kept()).closing, [])
 }
 
@@ -237,7 +240,7 @@ private fn message(kind: Int, body: List[Int]) -> Bytes {
 }
 
 fn test_answers_that_arent_the_usual_one() {
-  let one = postgres.describe_columns(Bytes.from_list([0, 1, 110, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 255, 255, 255, 255, 0, 0]) ?? "".to_bytes())
+  let one = columns.describe_columns(Bytes.from_list([0, 1, 110, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 255, 255, 255, 255, 0, 0]) ?? "".to_bytes())
   assert_eq(one.names(), ["n"])
   assert_eq(one.place("n"), 0)
   assert_eq(one.place("m"), -1)
@@ -248,11 +251,11 @@ fn test_answers_that_arent_the_usual_one() {
   let done = message(67, [83, 32, 49, 0])
   let ready = message(90, [73])
 
-  let usual = postgres.usual_answer(bound + row + done + ready, one)
+  let usual = answers.usual_answer(bound + row + done + ready, one)
   assert_eq("{usual.state} {usual.affected} {usual.count()}", "73 1 1")
 
   // No number at the end of what it did.
-  assert_eq(postgres.usual_answer(bound + message(67, [66, 0]) + ready, one).affected, 0)
+  assert_eq(answers.usual_answer(bound + message(67, [66, 0]) + ready, one).affected, 0)
 
   let others = [
     "".to_bytes(),
@@ -263,17 +266,17 @@ fn test_answers_that_arent_the_usual_one() {
     bound + message(68, [0, 1, 0, 0, 0, 9, 55]) + done + ready,
   ]
   for o in others {
-    assert_eq(postgres.usual_answer(o, one).state, 0)
+    assert_eq(answers.usual_answer(o, one).state, 0)
   }
 }
 
 fn test_an_error_without_a_code() {
-  assert_eq(postgres.field_of("Mhello\0\0".to_bytes(), 67), "")
+  assert_eq(server_errors.field_of("Mhello\0\0".to_bytes(), 67), "")
 }
 
 fn test_rows_whose_lengths_dont_add_up() {
   for body in [[0, 1, 0, 0, 0, 0, 55], [0, 2, 0, 0, 0, 1, 55]] {
-    let got = match postgres.split(message(68, body), [90]) {
+    let got = match wire.split(message(68, body), [90]) {
       ok(_) -> "read"
       err(e) -> e.message
     }
@@ -282,7 +285,7 @@ fn test_rows_whose_lengths_dont_add_up() {
 
   // Half a row waits for the rest.
   let row = message(68, [0, 1, 0, 0, 0, 1, 55])
-  let half = postgres.split(row + row.slice(0, 9), [90]) catch e {
+  let half = wire.split(row + row.slice(0, 9), [90]) catch e {
     panic(e.message)
   }
   assert_eq(half.rest.len(), 9)

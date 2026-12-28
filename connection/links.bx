@@ -1,0 +1,163 @@
+/*
+  The way to a server: plain TCP, TLS, or a pool's process. Sending, and
+  reading whole messages by a deadline.
+*/
+
+import net
+import time
+import tls
+import connection.cancelling.{Key}
+import connection.deadlines.{left_until}
+import connection.wire.{Batch, Msg, Piece, has, split}
+import connection.{login}
+import pool.pooling.{Ask}
+
+// How a connection reaches the server: plain TCP, TLS, or through a pool
+// (a process that lends real connections: see `pool`).
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+  Pooled(box: Channel[Ask])
+
+  // Sends `data` by `deadline` (a time.now_ms() moment; 0 for none), or
+  // fails: the connection is closed, or the server stopped reading, and it
+  // can't be used.
+  fn send(self, data: Bytes, deadline: Int) -> ! {
+    let sent = self.write(data, deadline) catch late {
+      // Half a message may have gone: nothing can follow it.
+      self.shut()
+      return Unavailable("postgres: the server didn't take the statement in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+    }
+
+    if not sent {
+      return Unavailable("postgres: the connection is closed", {"broken": "yes"})
+    }
+  }
+
+  private fn write(self, data: Bytes, deadline: Int) -> Bool! {
+    var sent = false
+    match self {
+      Plain(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      Secure(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      Pooled(_) -> {}
+    }
+    sent
+  }
+
+  // Whether nothing came since the last answer. On a connection that rests,
+  // anything is bad news: its end, or the server saying why it ends it.
+  fn quiet(self) -> Bool {
+    match self {
+      Plain(c) -> {
+        let _ = c.read_bytes_within(0) catch nothing { return true }
+      }
+      Secure(c) -> {
+        let _ = c.read_bytes_within(0) catch nothing { return true }
+      }
+      Pooled(_) -> {}
+    }
+    false
+  }
+
+  // This process has the connection from now on. false if it's closed.
+  fn keep(self) -> Bool {
+    match self {
+      Plain(c) -> c.keep()
+      Secure(c) -> c.keep()
+      Pooled(_) -> false
+    }
+  }
+
+  // Closes the socket (only the one owner of a connection does).
+  fn shut(self) {
+    match self {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
+      Pooled(_) -> {}
+    }
+  }
+
+  // The next bytes from the server: none when it closed the connection,
+  // Unavailable once `deadline` (a time.now_ms() moment; 0 for none) passed.
+  fn recv(self, deadline: Int) -> Bytes?! {
+    var got: Bytes? = none
+
+    match self {
+      Plain(c) -> got = if deadline == 0 { c.read_bytes() } else { c.read_bytes_within(deadline - time.now_ms())? }
+      Secure(c) -> got = if deadline == 0 { c.read_bytes() } else { c.read_bytes_within(deadline - time.now_ms())? }
+      Pooled(_) -> {}
+    }
+
+    got
+  }
+
+  /*
+    Messages, until one of the kinds in `stop` (and it). `rest` is what was
+    read past the previous batch. A 0 in `stop` returns as soon as any whole
+    message arrived, for answers too long to hold at once (COPY).
+
+    Past `deadline`, the statement is cancelled (with `key`) and the server
+    gets two more seconds to end it: the call fails with Unavailable, and
+    the connection stays usable. Failures the connection doesn't recover
+    from (closed, a malformed message, no answer even to the cancel) are
+    marked {"broken": "yes"}: close that connection.
+  */
+  fn receive(self, rest: Bytes, stop: List[Int], deadline: Int, key: Key?) -> Batch! {
+    var msgs: List[Msg] = []
+    var pieces: List[Piece] = []
+    var buf = rest
+    var limit = deadline
+    var cancelled = false
+
+    while true {
+      let got = split(buf, stop)
+      if got.done and msgs.len() == 0 and pieces.len() == 0 and not cancelled {
+        // The whole answer came at once, as most do.
+        return got
+      }
+      buf = got.rest
+
+      for m in got.msgs {
+        msgs.push(m)
+      }
+      for p in got.pieces {
+        pieces.push(p)
+      }
+
+      if got.done or (has(stop, 0) and msgs.len() > 0) {
+        if cancelled {
+          return Unavailable("postgres: no answer in time: the statement was cancelled", {"timeout": "yes"})
+        }
+        return Batch(msgs, pieces, buf, got.done)
+      }
+
+      let chunk = self.recv(limit) catch late {
+        var again = false
+
+        match key {
+          some(k) -> {
+            if not cancelled {
+              // Out of time: ask the server to cancel the statement, and
+              // read its answer, so the connection stays in step.
+              cancelled = true
+              again = true
+              k.send_cancel() catch unsent {}
+              limit = time.now_ms() + 2000
+            }
+          }
+          none -> {}
+        }
+
+        if again {
+          continue
+        }
+        return Unavailable("postgres: no answer in time: close this connection", {"timeout": "yes", "broken": "yes"})
+      }
+
+      match chunk {
+        none -> return Unavailable("postgres: the server closed the connection", {"broken": "yes"})
+        some(c) -> buf = if buf.len() == 0 { c } else { buf + c }
+      }
+    }
+  }
+}

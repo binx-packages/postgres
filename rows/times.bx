@@ -1,0 +1,46 @@
+/*
+  Dates and timestamps, binary or text, as a time.Time.
+*/
+
+import time
+
+// A binary date or timestamp as a time.Time, if it can hold it: a Time
+// counts nanoseconds since 1970 in an Int, so from the year 1677 to 2262.
+// (None for infinity, and for years past those.)
+fn moment(t: Int, v: Bytes) -> time.Time? {
+  moment_at(t, v, 0)
+}
+
+fn moment_at(t: Int, v: Bytes, at: Int) -> time.Time? {
+  // Microseconds since 2000-01-01 UTC, which is 946684800 seconds after
+  // 1970. A date counts days; bounded first, so it can't overflow.
+  var us = 0
+  if t == 1082 {
+    let days = v.int32_be(at)
+    if days > 95000 or days < -117000 {
+      return none
+    }
+    us = days * 86400000000
+  } else {
+    us = v.int64_be(at)
+  }
+
+  if us > 8276687236854775 or us < -10170056836854775 {
+    return none
+  }
+
+  time.Time((us + 946684800000000) * 1000, 0, none)
+}
+
+// The same, from PostgreSQL's text. It ends a timestamptz with "+00", where
+// time.parse wants "+00:00"; a date gets its midnight.
+fn text_moment(s: String) -> time.Time? {
+  var iso = if s.ends_with("+00") { s + ":00" } else { s }
+  if iso.len() == 10 {
+    iso = iso + " 00:00:00"
+  }
+  match time.parse(iso) {
+    ok(t) -> t
+    err(_) -> none
+  }
+}

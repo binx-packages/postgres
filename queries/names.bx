@@ -1,0 +1,10 @@
+/*
+  Names written for SQL, quoted.
+*/
+
+// A name for SQL, quoted: "Order" stays "Order", and a quote inside is
+// doubled, so it can't end the name early.
+@trusted(sql)
+fn identifier(name: String) -> String {
+  "\"{name.replace("\"", "\"\"")}\""
+}

@@ -4,6 +4,7 @@
 import net
 import postgres
 import time
+import connection.{wire}
 
 fn url() -> String {
   "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:25432/shop?sslmode=disable"
@@ -93,8 +94,8 @@ fn deaf(l: net.Listener) {
     none -> {}
     some(c) -> {
       let _ = c.read_bytes()
-      let key = postgres.message(75, postgres.int32(77) + postgres.int32(88))
-      c.write_bytes(postgres.message(82, postgres.int32(0)) + key + postgres.message(90, "I".to_bytes()))
+      let key = wire.message(75, wire.int32(77) + wire.int32(88))
+      c.write_bytes(wire.message(82, wire.int32(0)) + key + wire.message(90, "I".to_bytes()))
       let _ = c.read_bytes()
       time.sleep(6000)
       c.close()
@@ -138,7 +139,7 @@ fn test_a_server_that_ignores_the_cancel() {
 fn unread(l: net.Listener) {
   let c = l.accept() ?? panic("no client")
   let _ = c.read_bytes()
-  c.write_bytes(postgres.message(82, postgres.int32(0)) + postgres.message(90, "I".to_bytes()))
+  c.write_bytes(wire.message(82, wire.int32(0)) + wire.message(90, "I".to_bytes()))
   time.sleep(60_000)
   c.close()
 }

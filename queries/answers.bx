@@ -1,0 +1,194 @@
+/*
+  What the server answers to a statement: its rows, how many it changed,
+  or its error.
+*/
+
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.server_errors.{field_of, raise}
+import connection.wire.{empty}
+import rows.blocks.{Block}
+import rows.columns.{Columns, describe_columns}
+import rows.rows.{Row}
+import rows.spots.{Rows}
+
+// What a statement gave back.
+type Outcome {
+  blocks: List[Block]
+  affected: Int
+  cols: Columns
+
+  // The first error, as it came; empty when there's none.
+  problem: Bytes
+
+  // The server has read the statement (its error, if any, came later).
+  parsed: Bool
+
+  // The state after it: I(dle), T(ransaction), E(rror in one).
+  state: Int
+
+  // The last statement's answer was ROLLBACK.
+  undone: Bool = false
+
+  fn count(self) -> Int {
+    var n = 0
+    for b in self.blocks {
+      n += b.size()
+    }
+    n
+  }
+
+  fn rows(self) -> List[Row] {
+    let names = self.cols.names()
+    let count = names.len()
+    var index: Map[String, Int] = {}
+    var types: List[Int] = []
+    var formats: List[Int] = []
+    for i in 0..count {
+      index[names[i]] = i
+      types.push(self.cols.kind(i))
+      formats.push(if self.cols.binary(i) { 1 } else { 0 })
+    }
+
+    var out: List[Row] = []
+    for b in self.blocks {
+      for r in 0..b.size() {
+        var values: List[Bytes?] = []
+        for i in 0..count {
+          values.push(b.raw(r, i))
+        }
+        out.push(Row(names, index, types, formats, values))
+      }
+    }
+    out
+  }
+
+  // The error's code, like "42P01"; "" when there's none.
+  fn code(self) -> String {
+    self.problem.len() == 0 ? "" : field_of(self.problem, 67)
+  }
+
+  // Itself, or its error as a failure.
+  fn right(self) -> Outcome! {
+    if self.problem.len() > 0 {
+      raise(self.problem)
+    }
+    self
+  }
+}
+
+// An outcome with one row: anything else is a failure.
+fn only(out: Outcome) -> Outcome! {
+  let n = out.count()
+  if n == 0 {
+    return NotFound("postgres: the query gave no row")
+  }
+  if n > 1 {
+    return Conflict("postgres: the query gave {n} rows, and one was expected")
+  }
+  out
+}
+
+extend Conn {
+  // Reads the server's answer up to "ready for the next query" (Z), and
+  // fails with the error in it, if any. `cols` describes the columns when
+  // they're known in advance (a prepared statement); otherwise a
+  // RowDescription (T) says.
+  fn outcome(self, cols: Columns) -> Outcome! {
+    self.outcome_of(cols)?.right()
+  }
+
+  // The same, with the error left in the outcome.
+  private fn outcome_of(self, cols: Columns) -> Outcome! {
+    let limit = after(self.cfg.timeout)
+
+    // (Out of time, or closed: `receive` finds the same, and deals with it.)
+    let first = self.link.recv(limit) catch late { none }
+    let start = first ?? empty()
+
+    let whole = usual_answer(start, cols)
+    if whole.state != 0 {
+      return whole
+    }
+
+    let batch = self.link.receive(start, [90], limit, self.key_of())
+
+    var out = Outcome([], 0, cols, empty(), false, 0)
+
+    // Messages BinX doesn't use (notices, settings changing, notifications
+    // meant for a listener) are passed over: a newer server may send new
+    // ones, and they never change the answer.
+    for m in batch.msgs {
+      if m.kind == 69 and out.problem.len() == 0 {
+        // The first error is the one that matters.
+        out.problem = m.body
+
+      } else if m.kind == 84 {
+        // RowDescription: the columns' names, types and formats.
+        out.cols = describe_columns(m.body)
+
+      } else if m.kind == 67 {
+        // CommandComplete: "INSERT 0 3", "UPDATE 2", "SELECT 10"...
+        out.affected = number_before(m.body, m.body.len() - 1)
+        out.undone = m.body.len() == 9 and m.body.slice(0, 8) == "ROLLBACK".to_bytes()
+
+      } else if m.kind == 49 or m.kind == 50 {
+        // ParseComplete, BindComplete: the server has the statement.
+        out.parsed = true
+
+      } else if m.kind == 90 {
+        out.state = m.body.byte(0)
+      }
+    }
+
+    for p in batch.pieces {
+      out.blocks.push(Block(out.cols, p.data, p.at))
+    }
+    out
+  }
+}
+
+/*
+  The answer of a statement the server keeps, when it came in one piece and
+  went well, as most do: BindComplete, rows, CommandComplete, ReadyForQuery.
+  Read in one go, with nothing copied. Its `state` is 0 for any other
+  answer, which `split` then takes apart message by message.
+*/
+private fn usual_answer(buf: Bytes, cols: Columns) -> Outcome {
+  let other = Outcome([], 0, cols, empty(), false, 0)
+  let end = buf.len()
+
+  if end < 16 or buf.byte(0) != 50 or buf.int32_be(1) != 4 {
+    return other
+  }
+
+  var rows = Rows()
+  rows.read(buf, 5)
+  let done = rows.next
+  if rows.broken or end - done < 11 or buf.byte(done) != 67 {
+    return other
+  }
+
+  // CommandComplete, then ReadyForQuery (6 bytes) as the last thing.
+  let ready = done + 1 + buf.int32_be(done + 1)
+  if ready != end - 6 or buf.byte(ready) != 90 {
+    return other
+  }
+
+  let blocks = if rows.at.len() > 0 { [Block(cols, buf, rows.at)] } else { [] }
+  Outcome(blocks, number_before(buf, ready - 1), cols, other.problem, true, buf.byte(end - 1))
+}
+
+// The number that ends at `end` (not included): 3 of "INSERT 0 3"; 0 when
+// there's none.
+private fn number_before(buf: Bytes, end: Int) -> Int {
+  var n = 0
+  var tens = 1
+  var at = end - 1
+  while at >= 0 and buf.byte(at) >= 48 and buf.byte(at) <= 57 {
+    n += (buf.byte(at) - 48) * tens
+    tens *= 10
+    at -= 1
+  }
+  n
+}

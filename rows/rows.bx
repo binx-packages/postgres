@@ -1,0 +1,185 @@
+/*
+  A row, its columns read by name.
+*/
+
+import time
+import connection.wire.{hex, octets}
+import rows.arrays.{parse_array}
+import rows.texts.{binary_text}
+import rows.times.{moment, text_moment}
+
+// One row of a result. Read its columns by name: `row.string("name")`.
+type Row {
+  names: List[String]
+  index: Map[String, Int]
+
+  // Each column's PostgreSQL type (its OID: 23 is int4, 25 text...), and
+  // whether its value came as text (0) or binary (1).
+  types: List[Int]
+  formats: List[Int]
+
+  // The values, exactly as they came; none is NULL.
+  values: List[Bytes?]
+
+  // The column `name` as text (as psql shows it); none if it is NULL.
+  fn string(self, name: String) -> String? {
+    self.text_at(self.position(name))
+  }
+
+  // The column `name` as an Int; none if it is NULL.
+  fn int(self, name: String) -> Int? {
+    let i = self.position(name)
+
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        // Binary integers are read as they are; anything else as text.
+        if self.formats[i] == 1 {
+          let t = self.types[i]
+          if t == 20 {
+            return v.int64_be(0)
+          }
+          if t == 23 {
+            return v.int32_be(0)
+          }
+          if t == 21 {
+            return v.int16_be(0)
+          }
+        }
+
+        let s = self.text_at(i) ?? ""
+        s.to_int() ?? wrong(name, s, "an Int")
+      }
+    }
+  }
+
+  // The column `name` as a Float; none if it is NULL.
+  fn float(self, name: String) -> Float? {
+    match self.text_at(self.position(name)) {
+      none -> none
+      some(v) -> v.to_float() ?? wrong_float(name, v)
+    }
+  }
+
+  // The column `name` as a Decimal (exact: for money and `numeric`); none if
+  // it is NULL.
+  fn decimal(self, name: String) -> Decimal? {
+    match self.text_at(self.position(name)) {
+      none -> none
+      some(v) -> v.to_decimal() ?? wrong_decimal(name, v)
+    }
+  }
+
+  // The column `name` as a Bool; none if it is NULL.
+  fn bool(self, name: String) -> Bool? {
+    match self.text_at(self.position(name)) {
+      none -> none
+      some(v) -> {
+        if v != "t" and v != "f" {
+          let _ = wrong(name, v, "a Bool")
+        }
+        v == "t"
+      }
+    }
+  }
+
+  // The column `name` (a bytea) as Bytes; none if it is NULL.
+  fn bytes(self, name: String) -> Bytes? {
+    let i = self.position(name)
+
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        if self.formats[i] == 1 {
+          return v
+        }
+
+        // The text form: \x, then two hex digits per byte.
+        let s = v.to_string() ?? ""
+        if not s.starts_with("\\x") or s.len() % 2 != 0 {
+          let _ = wrong(name, s, "a bytea")
+        }
+
+        var out: List[Int] = []
+        var at = 2
+        while at < s.len() {
+          out.push(hex(s.byte(at)) * 16 + hex(s.byte(at + 1)))
+          at += 2
+        }
+        octets(out)
+      }
+    }
+  }
+
+  // The column `name` (a timestamptz, timestamp or date) as a time.Time, in
+  // UTC; none if it is NULL. A timestamp without a time zone is read as UTC.
+  fn timestamp(self, name: String) -> time.Time? {
+    let i = self.position(name)
+
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        if self.formats[i] == 1 {
+          return moment(self.types[i], v) ?? too_far(name, binary_text(self.types[i], v))
+        }
+
+        let s = v.to_string() ?? ""
+        text_moment(s) ?? wrong_time(name, s)
+      }
+    }
+  }
+
+  // The column `name` (a one-dimensional array) as its items, as text:
+  // {a,"b c",NULL} gives ["a", "b c", none]; none if it is NULL.
+  fn list(self, name: String) -> List[String?]? {
+    match self.text_at(self.position(name)) {
+      none -> none
+      some(s) -> parse_array(name, s)
+    }
+  }
+
+  // The names of the row's columns, in order.
+  fn columns_of(self) -> List[String] {
+    self.names
+  }
+
+  fn position(self, name: String) -> Int {
+    match self.index[name] {
+      some(i) -> i
+      none -> panic("postgres: no column \"{name}\" in this row (its columns: {self.names.join(", ")})")
+    }
+  }
+
+  // Column `i` as text, whichever form it came in.
+  fn text_at(self, i: Int) -> String? {
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        if self.formats[i] == 0 {
+          return v.to_string() ?? ""
+        }
+        binary_text(self.types[i], v)
+      }
+    }
+  }
+}
+
+fn wrong(name: String, v: String, kind: String) -> Int {
+  panic("postgres: column \"{name}\" holds \"{v}\", not {kind}")
+}
+
+private fn wrong_float(name: String, v: String) -> Float {
+  panic("postgres: column \"{name}\" holds \"{v}\", not a Float")
+}
+
+private fn wrong_decimal(name: String, v: String) -> Decimal {
+  panic("postgres: column \"{name}\" holds \"{v}\", not a Decimal")
+}
+
+private fn too_far(name: String, v: String) -> time.Time {
+  panic("postgres: column \"{name}\" holds \"{v}\", not a time BinX can hold (1677 to 2262)")
+}
+
+private fn wrong_time(name: String, v: String) -> time.Time {
+  panic("postgres: column \"{name}\" holds \"{v}\", not a time")
+}

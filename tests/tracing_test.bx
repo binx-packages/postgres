@@ -4,6 +4,7 @@
 
 import postgres
 import process
+import connection.{tracing}
 
 fn url() -> String {
   "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:25432/shop?sslmode=disable"
@@ -44,14 +45,14 @@ fn starts(lines: List[String]) -> List[String] {
 fn failed_as(r: Int!, kind: String) -> Bool {
   match r {
     ok(_) -> false
-    err(e) -> postgres.kind_text(e.kind) == kind
+    err(e) -> tracing.kind_text(e.kind) == kind
   }
 }
 
 fn rows_failed_as(r: List[postgres.Row]!, kind: String) -> Bool {
   match r {
     ok(_) -> false
-    err(e) -> postgres.kind_text(e.kind) == kind
+    err(e) -> tracing.kind_text(e.kind) == kind
   }
 }
 
@@ -239,15 +240,15 @@ fn test_an_untraced_connection_reports_nothing() {
 // ------------------------------------------------------------ the operation
 
 fn test_the_operation_is_the_sql_s_first_word() {
-  assert_eq(postgres.operation_of("select 1"), "SELECT")
-  assert_eq(postgres.operation_of("  \n\twith t as (select 1) select * from t"), "WITH")
-  assert_eq(postgres.operation_of("(select 1) union (select 2)"), "SELECT")
-  assert_eq(postgres.operation_of("-- the orders\ninsert into orders values (1)"), "INSERT")
-  assert_eq(postgres.operation_of("/* hint */ update orders set x = 1"), "UPDATE")
-  assert_eq(postgres.operation_of("/* never closed"), "")
-  assert_eq(postgres.operation_of("-- only a comment"), "")
-  assert_eq(postgres.operation_of(""), "")
-  assert_eq(postgres.operation_of("my_proc_2()"), "MY_PROC_2")
+  assert_eq(tracing.operation_of("select 1"), "SELECT")
+  assert_eq(tracing.operation_of("  \n\twith t as (select 1) select * from t"), "WITH")
+  assert_eq(tracing.operation_of("(select 1) union (select 2)"), "SELECT")
+  assert_eq(tracing.operation_of("-- the orders\ninsert into orders values (1)"), "INSERT")
+  assert_eq(tracing.operation_of("/* hint */ update orders set x = 1"), "UPDATE")
+  assert_eq(tracing.operation_of("/* never closed"), "")
+  assert_eq(tracing.operation_of("-- only a comment"), "")
+  assert_eq(tracing.operation_of(""), "")
+  assert_eq(tracing.operation_of("my_proc_2()"), "MY_PROC_2")
 }
 
 // A failure of each kind, by number.

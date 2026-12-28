@@ -1,0 +1,192 @@
+/*
+  Statements, sent. One with its values goes in one trip the first time,
+  and under a name the server keeps from then on; SQL without values goes
+  as it is, several statements at once if need be.
+*/
+
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.wire.{cstr, int16, message}
+import queries.answers.{Outcome}
+import queries.binding.{all_text, asking, bind, closed, describe_it, run_it, values_of}
+import queries.kept.{Kept, forget, group_for, learned}
+import rows.columns.{no_columns}
+
+extend Conn {
+  // `run` on this connection, with all that the answer said.
+  @sql(sql)
+  private fn run_whole(self, sql: String) -> Outcome! {
+    let t = self.trace_start(sql)
+    let out = self.run_now(sql) catch e {
+      self.trace_failed(t, e)
+      return e
+    }
+    self.trace_done(t, -1)
+    out
+  }
+
+  @sql(sql)
+  private fn run_now(self, sql: String) -> Outcome! {
+    // The simple query protocol ("Q"): the only one that takes several
+    // statements at once.
+    self.link.send(message(81, cstr(sql)), after(self.cfg.timeout))
+
+    let out = self.outcome(no_columns())
+    // After a statement that failed, PostgreSQL answers "commit" with
+    // ROLLBACK, and no error: nothing of the transaction was kept.
+    if out.undone and sql.trim().lower() == "commit" {
+      return error("postgres: the commit undid the transaction: a statement in it had failed, and its failure was caught")
+    }
+    out
+  }
+
+  // Runs one statement with its values. `binary`: ask for each column in
+  // the form that's quickest to read, once its type is known.
+  @sql(sql)
+  private fn ask(self, sql: String, params: List[String?], binary: Bool) -> Outcome! {
+    match self.link {
+      Pooled(box) -> {
+        let c = self.borrow_for(box)
+        let out = c.ask(sql, params, binary) catch e {
+          c.give_back_after(box, e)
+          return e
+        }
+        c.give_back_as(box, out.state)
+        return out
+      }
+      _ -> {}
+    }
+
+    match self.tracer {
+      none -> return self.ask_now(sql, params, binary)
+      some(_) -> {}
+    }
+
+    let t = self.trace_start(sql)
+    let out = self.ask_now(sql, params, binary) catch e {
+      self.trace_failed(t, e)
+      return e
+    }
+    self.trace_done(t, out.count())
+    out
+  }
+
+  /*
+    A statement seen for the first time runs in one trip and leaves nothing
+    on the server. The second time, the server keeps it under a name, and
+    from then on only the values travel: it isn't read and planned again.
+    `?statement_cache=0` in the address turns this off.
+  */
+  @sql(sql)
+  private fn ask_now(self, sql: String, params: List[String?], binary: Bool) -> Outcome! {
+    if self.kept.len() == 0 {
+      return self.ask_once(sql, values_of(params)?)?.right()
+    }
+
+    let group = group_for(self.kept, sql)
+    var kept = Kept()
+    match group.receive_within(0).value() {
+      some(k) -> kept = k
+      // Another process that uses this connection has it right now.
+      none -> return self.ask_once(sql, values_of(params)?)?.right()
+    }
+
+    let at = kept.find(sql)
+
+    // Most often it's known, and only the values go. (Looked at in its
+    // place: a plan taken out would be copied when the group goes back.)
+    if at >= 0 and kept.plans[at].end.len() > 0 {
+      let cols = kept.plans[at].cols
+      let question = asking(kept.plans[at].head, params, binary ? kept.plans[at].end : all_text(), binary ? cols.count : 0) catch e {
+        group.send(kept)
+        return e
+      }
+      group.send(kept)
+
+      self.link.send(question, after(self.cfg.timeout))
+      let out = self.outcome_of(binary ? cols.quickly() : cols)?
+      return out.problem.len() == 0 ? out : self.or_again(sql, values_of(params)?, out)
+    }
+
+    let values = values_of(params) catch e {
+      group.send(kept)
+      return e
+    }
+    if at < 0 {
+      // The first time.
+      kept.add(sql, self.cfg.statement_cache / self.kept.len())
+      group.send(kept)
+      return self.ask_once(sql, values)?.right()
+    }
+
+    let plan = kept.plans[at]
+    if plan.name == "" {
+      kept.name_it(at)
+      let name = kept.plans[at].name
+      let old = kept.closing
+      kept.closing = []
+      group.send(kept)
+      return self.ask_first(sql, name, values, closed(old))?.right()
+    }
+    group.send(kept)
+
+    // It got its name in a run that failed: describe it now.
+    self.or_again(sql, values, self.ask_described(sql, plan.name, values)?)
+  }
+
+  // In one trip: Parse the SQL, Bind the values, Describe the columns,
+  // Execute, then Sync to end it.
+  @sql(sql)
+  private fn ask_once(self, sql: String, values: Bytes) -> Outcome! {
+    let parse = message(80, cstr("") + cstr(sql) + int16(0))
+
+    self.link.send(parse + bind("", values) + describe_it() + run_it(), after(self.cfg.timeout))
+
+    self.outcome_of(no_columns())
+  }
+
+  // The same, and the server keeps the statement as `name`. `first`:
+  // messages that go before.
+  @sql(sql)
+  private fn ask_first(self, sql: String, name: String, values: Bytes, first: Bytes) -> Outcome! {
+    let parse = message(80, cstr(name) + cstr(sql) + int16(0))
+
+    self.link.send(first + parse + bind(name, values) + describe_it() + run_it(), after(self.cfg.timeout))
+
+    let out = self.outcome_of(no_columns())?
+    learned(group_for(self.kept, sql), sql, name, out)
+    out
+  }
+
+  @sql(sql)
+  private fn ask_described(self, sql: String, name: String, values: Bytes) -> Outcome! {
+    self.link.send(bind(name, values) + describe_it() + run_it(), after(self.cfg.timeout))
+
+    let out = self.outcome_of(no_columns())?
+    learned(group_for(self.kept, sql), sql, name, out)
+    out
+  }
+
+  // The answer of a kept statement. When the server no longer has it, or a
+  // table changed so much that it gives other columns, it's forgotten, and
+  // run again as if it were new (nothing ran yet). Inside a transaction the
+  // failure has already ended it, so the failure is the answer.
+  @sql(sql)
+  private fn or_again(self, sql: String, values: Bytes, out: Outcome) -> Outcome! {
+    if out.problem.len() == 0 {
+      return out
+    }
+
+    let code = out.code()
+    if code != "26000" and code != "0A000" {
+      return out.right()
+    }
+
+    forget(group_for(self.kept, sql), sql, code == "0A000")
+
+    if out.state != 73 {
+      return out.right()
+    }
+    self.ask_once(sql, values)?.right()
+  }
+}

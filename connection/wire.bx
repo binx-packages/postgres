@@ -1,0 +1,177 @@
+/*
+  PostgreSQL's messages, byte by byte: taking what arrived apart, and
+  writing what is sent.
+*/
+
+import rows.spots.{Rows}
+
+// One message from the server.
+type Msg {
+  kind: Int
+  body: Bytes
+}
+
+// Messages received, the bytes that came after them, and whether the last
+// one is the kind that was waited for.
+type Batch {
+  msgs: List[Msg]
+
+  // The rows (DataRow, D) apart: those of each piece that arrived.
+  pieces: List[Piece]
+  rest: Bytes
+  done: Bool
+}
+
+// Rows in what arrived: where each of their values starts, -1 for NULL.
+type Piece {
+  data: Bytes
+  at: List[Int]
+}
+
+// The whole messages at the start of `buf`, up to one of the kinds in
+// `stop`: each is a kind byte, a length that counts itself but not the
+// kind, then the body. `rest` keeps what comes after (often the start of
+// the next message).
+fn split(buf: Bytes, stop: List[Int]) -> Batch! {
+  var msgs: List[Msg] = []
+  var rows = Rows()
+  var at = 0
+  let end = buf.len()
+
+  while end - at >= 5 {
+    let kind = buf.byte(at)
+
+    if kind == 68 {
+      rows.read(buf, at)
+      if rows.broken {
+        return Unavailable("postgres: the server sent a malformed message", {"broken": "yes"})
+      }
+      if rows.next == at {
+        break
+      }
+      at = rows.next
+      continue
+    }
+
+    let len = buf.int32_be(at + 1)
+    if len < 4 {
+      return Unavailable("postgres: the server sent a malformed message", {"broken": "yes"})
+    }
+
+    let next = at + 1 + len
+    if next > end {
+      break
+    }
+    msgs.push(Msg(kind, buf.slice(at + 5, next)))
+    at = next
+
+    if has(stop, kind) {
+      return Batch(msgs, pieces_of(buf, rows.at), buf.slice(at, end), true)
+    }
+  }
+
+  Batch(msgs, pieces_of(buf, rows.at), buf.slice(at, end), false)
+}
+
+private fn pieces_of(buf: Bytes, rows: List[Int]) -> List[Piece] {
+  rows.len() == 0 ? [] : [Piece(buf, rows)]
+}
+
+fn has(xs: List[Int], x: Int) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}
+
+// A message: its kind, its length (counting the length itself), its body.
+fn message(kind: Int, body: Bytes) -> Bytes {
+  octets([kind]) + int32(body.len() + 4) + body
+}
+
+// Sync (S): ends a group of messages; the server answers ReadyForQuery.
+fn sync() -> Bytes {
+  message(83, empty())
+}
+
+fn int32(n: Int) -> Bytes {
+  octets([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255])
+}
+
+fn int16(n: Int) -> Bytes {
+  octets([(n >> 8) & 255, n & 255])
+}
+
+// `s` and the zero byte that ends strings in the protocol.
+fn cstr(s: String) -> Bytes {
+  s.to_bytes() + zero()
+}
+
+// The zero-terminated string at `at`.
+fn cstring(b: Bytes, at: Int) -> String {
+  var end = at
+  while end < b.len() and b.byte(end) != 0 {
+    end += 1
+  }
+  b.slice(at, end).to_string() ?? ""
+}
+
+fn octets(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? empty()
+}
+
+fn zero() -> Bytes {
+  octets([0])
+}
+
+fn empty() -> Bytes {
+  "".to_bytes()
+}
+
+// A message written in one piece of memory.
+type Writer {
+  data: List[Byte] = []
+
+  var fn byte(self, b: Int) {
+    self.data.push(b)
+  }
+
+  var fn int16(self, n: Int) {
+    self.data.push((n >> 8) & 255)
+    self.data.push(n & 255)
+  }
+
+  var fn int32(self, n: Int) {
+    self.data.push((n >> 24) & 255)
+    self.data.push((n >> 16) & 255)
+    self.data.push((n >> 8) & 255)
+    self.data.push(n & 255)
+  }
+
+  var fn text(self, s: String) {
+    self.data.append(s.to_bytes())
+  }
+
+  var fn bytes(self, b: Bytes) {
+    self.data.append(b)
+  }
+
+  fn done(self) -> Bytes {
+    self.data.to_bytes()
+  }
+}
+
+fn hex(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  if c >= 65 and c <= 70 {
+    return c - 55
+  }
+  -1
+}

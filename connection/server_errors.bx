@@ -1,0 +1,93 @@
+/*
+  The server's errors: from a SQLSTATE code to a BinX failure kind.
+*/
+
+import connection.wire.{cstring}
+
+// One field of an error, by its letter: 67 (C) is the code.
+fn field_of(body: Bytes, letter: Int) -> String {
+  var at = 0
+  while at < body.len() and body.byte(at) != 0 {
+    let value = cstring(body, at + 1)
+    if body.byte(at) == letter {
+      return value
+    }
+    at += value.len() + 2
+  }
+  ""
+}
+
+/*
+  An ErrorResponse as a failure of the right kind, so a web server answers
+  with the right status by itself:
+
+    23505, 23503, 40xxx     Conflict       unique, foreign key, run it again
+    22xxx, 23xxx            Invalid        a value the column refuses
+    28xxx                   Unauthorized   login refused
+    42501                   Forbidden      no permission
+    08xxx, 53xxx, 57xxx     Unavailable    connection, resources, shutdown
+    anything else           Failed
+
+  The message holds the server's text, detail and hint, and the SQLSTATE
+  code in brackets. `e.fields` has "code", "message" (the server's message
+  alone, without the detail and hint, which can quote a row's values), and
+  "constraint", "table", "column" and "schema" when the server names them.
+*/
+fn raise(body: Bytes) -> ! {
+  var f: Map[String, String] = {}
+  var at = 0
+
+  while at < body.len() and body.byte(at) != 0 {
+    let key = body.slice(at, at + 1).to_string() ?? "?"
+    let value = cstring(body, at + 1)
+    f[key] = value
+    at += value.len() + 2
+  }
+
+  let code = f["C"] ?? "?????"
+
+  var text = "postgres: {f["M"] ?? "error"}"
+  match f["P"] {
+    some(p) -> text = "{text} (at character {p} of the SQL)"
+    none -> {}
+  }
+  match f["D"] {
+    some(d) -> text = "{text}. {d}"
+    none -> {}
+  }
+  match f["H"] {
+    some(h) -> text = "{text}. Hint: {h}"
+    none -> {}
+  }
+  text = "{text} [{code}]"
+
+  // The server's message alone, without detail or hint, which may quote
+  // the row's values: what a tracer is given (as Go's pgx gives).
+  var fields: Map[String, String] = {"code": code, "message": f["M"] ?? "error"}
+  for pair in [["n", "constraint"], ["t", "table"], ["c", "column"], ["s", "schema"]] {
+    match f[pair[0]] {
+      some(v) -> fields[pair[1]] = v
+      none -> {}
+    }
+  }
+
+  let class = code.slice(0, 2)
+
+  if code == "23505" or code == "23503" or class == "40" {
+    return Conflict(text, fields)
+  }
+  if class == "22" or class == "23" {
+    return Invalid(text, fields)
+  }
+  if class == "28" {
+    return Unauthorized(text, fields)
+  }
+  if code == "42501" {
+    return Forbidden(text, fields)
+  }
+  if class == "08" or class == "53" or class == "57" {
+    return Unavailable(text, fields)
+  }
+
+  Failed(text, fields)
+}

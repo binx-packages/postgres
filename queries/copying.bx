@@ -1,0 +1,181 @@
+/*
+  COPY in and out, for millions of rows.
+*/
+
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.server_errors.{raise}
+import connection.wire.{cstr, cstring, empty, message}
+import rows.columns.{no_columns}
+
+extend Conn {
+  /*
+    COPY ... FROM STDIN: sends `data` (each piece in the format the COPY asks
+    for, usually lines of CSV ending in "\n") and gives how many rows went
+    in. The fastest way to load many rows.
+
+      db.copy_in("copy cities (name, population) from stdin with (format csv)",
+                 ["Montreal,1762949\n", "Laval,438366\n"])
+  */
+  @sql(sql)
+  fn copy_in(self, sql: String, data: List[String]) -> Int! {
+    let pieces: Channel[String] = channel()
+
+    for d in data {
+      pieces.send(d)
+    }
+    pieces.close()
+
+    self.copy_in_from(sql, pieces)
+  }
+
+  // As `copy_in`, reading the pieces from a channel until it's closed: for
+  // data too big to hold at once (another process reads a file and sends it).
+  @sql(sql)
+  fn copy_in_from(self, sql: String, pieces: Channel[String]) -> Int! {
+    match self.link {
+      Pooled(box) -> {
+        let c = self.borrow_for(box)
+        let n = c.copy_in_from(sql, pieces) catch e {
+          c.give_back_after(box, e)
+          return e
+        }
+        c.give_back(box)
+        return n
+      }
+      _ -> {}
+    }
+
+    let t = self.trace_start(sql)
+    let n = self.copy_in_now(sql, pieces) catch e {
+      self.trace_failed(t, e)
+      return e
+    }
+    self.trace_done(t, -1)
+    n
+  }
+
+  @sql(sql)
+  fn copy_in_now(self, sql: String, pieces: Channel[String]) -> Int! {
+    self.link.send(message(81, cstr(sql)), after(self.cfg.timeout))
+
+    // The server answers CopyInResponse (G) when it's ready for the data, or
+    // an error and ReadyForQuery (Z) when the SQL is wrong.
+    let start = self.link.receive(empty(), [71, 90], after(self.cfg.timeout), self.key_of())
+    let last = start.msgs[start.msgs.len() - 1]
+
+    if last.kind == 90 {
+      for m in start.msgs {
+        if m.kind == 69 {
+          raise(m.body)
+        }
+      }
+      return Invalid("postgres: copy_in needs a COPY ... FROM STDIN statement")
+    }
+
+    // CopyData (d) for each piece, sent in batches of about 64 KB.
+    var batch = empty()
+
+    for piece in pieces {
+      batch = batch + message(100, piece.to_bytes())
+
+      if batch.len() >= 65536 {
+        self.link.send(batch, after(self.cfg.timeout))
+        batch = empty()
+      }
+    }
+
+    // CopyDone (c), then the result.
+    self.link.send(batch + message(99, empty()), after(self.cfg.timeout))
+
+    self.outcome(no_columns())?.affected
+  }
+
+  // COPY ... TO STDOUT: gives everything the COPY writes, as one String.
+  @sql(sql)
+  fn copy_out(self, sql: String) -> String! {
+    let pieces: Channel[String] = channel()
+    self.copy_out_to(sql, pieces)
+    pieces.close()
+
+    var parts: List[String] = []
+    for p in pieces {
+      parts.push(p)
+    }
+
+    parts.join("")
+  }
+
+  // As `copy_out`, sending each piece (usually one row) to `pieces` as it
+  // arrives, for results too big to hold at once. Gives how many rows.
+  @sql(sql)
+  fn copy_out_to(self, sql: String, pieces: Channel[String]) -> Int! {
+    match self.link {
+      Pooled(box) -> {
+        let c = self.borrow_for(box)
+        let n = c.copy_out_to(sql, pieces) catch e {
+          c.give_back_after(box, e)
+          return e
+        }
+        c.give_back(box)
+        return n
+      }
+      _ -> {}
+    }
+
+    let t = self.trace_start(sql)
+    let n = self.copy_out_now(sql, pieces) catch e {
+      self.trace_failed(t, e)
+      return e
+    }
+    self.trace_done(t, n)
+    n
+  }
+
+  @sql(sql)
+  fn copy_out_now(self, sql: String, pieces: Channel[String]) -> Int! {
+    self.link.send(message(81, cstr(sql)), after(self.cfg.timeout))
+
+    let deadline = after(self.cfg.timeout)
+    var rest = empty()
+    var problem = empty()
+    var rows = 0
+    var copying = false
+
+    // What has arrived, a little at a time, so a huge COPY never sits in
+    // memory: each CopyData (d) goes straight to the channel.
+    while true {
+      let batch = self.link.receive(rest, [0, 90], deadline, self.key_of())
+      rest = batch.rest
+
+      for m in batch.msgs {
+        if m.kind == 72 {
+          // CopyOutResponse: the data follows.
+          copying = true
+
+        } else if m.kind == 100 {
+          pieces.send(m.body.to_string() ?? "")
+
+        } else if m.kind == 67 {
+          // CommandComplete: "COPY 3".
+          let words = cstring(m.body, 0).split(" ")
+          rows = words[words.len() - 1].to_int() ?? 0
+
+        } else if m.kind == 69 and problem.len() == 0 {
+          problem = m.body
+        }
+      }
+
+      // ReadyForQuery (Z): the end.
+      if batch.done {
+        if problem.len() > 0 {
+          raise(problem)
+        }
+        if not copying {
+          return Invalid("postgres: copy_out needs a COPY ... TO STDOUT statement")
+        }
+        return rows
+      }
+    }
+  }
+}

@@ -1,0 +1,115 @@
+/*
+  A statement's values, as the messages that carry them: Bind, and what
+  goes after it (Describe, Execute, Close).
+*/
+
+import connection.wire.{Writer, cstr, empty, int16, int32, message, octets, sync}
+
+// The values of a Bind message: all as text (format 0), NULL as length -1.
+fn values_of(params: List[String?]) -> Bytes! {
+  if params.len() > 65535 {
+    return Invalid(too_many(params.len()))
+  }
+
+  var out = Writer()
+  out.int16(0)
+  out.int16(params.len())
+
+  for p in params {
+    match p {
+      none -> out.int32(-1)
+      some(v) -> {
+        out.int32(v.len())
+        out.text(v)
+      }
+    }
+  }
+
+  out.done()
+}
+
+// Bind (B): the values of a statement, and its answer all as text.
+fn bind(name: String, values: Bytes) -> Bytes {
+  bind_with(name, values, int16(0), 0)
+}
+
+// How a Bind of the statement `name` starts, after its length: no portal's
+// name, the statement's, and every value as text.
+fn bind_head(name: String) -> Bytes {
+  cstr("") + cstr(name) + int16(0)
+}
+
+// Bind for a statement the server keeps, and anything to send after it, in
+// one piece: what `bind_with(name, values_of(params), end, columns)` gives,
+// from its `bind_head`.
+fn asking(head: Bytes, params: List[String?], end: Bytes, columns: Int) -> Bytes! {
+  if params.len() > 65535 {
+    return Invalid(too_many(params.len()))
+  }
+
+  var size = 4 + head.len() + 2 + 2 + 2 * columns
+  for p in params {
+    size += 4 + (p ?? "").len()
+  }
+
+  var out = Writer()
+  out.byte(66)
+  out.int32(size)
+  out.bytes(head)
+  out.int16(params.len())
+  for p in params {
+    match p {
+      none -> out.int32(-1)
+      some(v) -> {
+        out.int32(v.len())
+        out.text(v)
+      }
+    }
+  }
+  out.bytes(end)
+  out.done()
+}
+
+private fn too_many(n: Int) -> String {
+  "postgres: at most 65535 values in one statement, got {n}"
+}
+
+// What goes after the values for an answer all as text.
+fn all_text() -> Bytes {
+  int16(0) + run_it()
+}
+
+// The same, with the forms of its `columns` columns already written, and
+// anything to send after them.
+private fn bind_with(name: String, values: Bytes, end: Bytes, columns: Int) -> Bytes {
+  // The length counts itself, the two names' last bytes and the forms, and
+  // not what comes after.
+  var out = Writer()
+  out.byte(66)
+  out.int32(4 + 1 + name.len() + 1 + values.len() + 2 + 2 * columns)
+  out.byte(0)
+  out.text(name)
+  out.byte(0)
+  out.bytes(values)
+  out.bytes(end)
+  out.done()
+}
+
+// Describe (D) the columns of what was bound.
+fn describe_it() -> Bytes {
+  message(68, octets([80]) + cstr(""))
+}
+
+// Execute (E) what was bound, all its rows, and Sync.
+fn run_it() -> Bytes {
+  message(69, cstr("") + int32(0)) + sync()
+}
+
+// Close (C) Statements (S), by name.
+fn closed(names: List[String]) -> Bytes {
+  var out = empty()
+  for n in names {
+    out = out + message(67, octets([83]) + cstr(n))
+  }
+  out
+}

@@ -1,0 +1,135 @@
+/*
+  Transactions: begin, commit, rollback, savepoints, and
+  `transaction(...)`, which can't be left open by mistake.
+*/
+
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.wire.{empty, sync}
+import queries.names.{identifier}
+
+// Where a connection stands.
+enum Status {
+  Idle = "idle"
+  InTransaction = "transaction"
+
+  // Inside one where a statement failed: only `rollback` works.
+  FailedTransaction = "failed"
+}
+
+// How much a transaction sees of the others at work.
+enum Isolation {
+  // PostgreSQL's default.
+  ReadCommitted = "read committed"
+
+  // Under these two, a transaction that clashes with another fails with
+  // Conflict (SQLSTATE 40001): run it again.
+  RepeatableRead = "repeatable read"
+  Serializable = "serializable"
+}
+
+extend Conn {
+  // Starts a transaction: what it does is seen by others only after `commit`,
+  // and `rollback` undoes it all.
+  fn begin(self) -> ! {
+    self.run("begin")
+  }
+
+  fn commit(self) -> ! {
+    self.run("commit")
+  }
+
+  fn rollback(self) -> ! {
+    self.run("rollback")
+  }
+
+  // A point inside a transaction to roll back to, without undoing all of it.
+  fn savepoint(self, name: String) -> ! {
+    self.run("savepoint {identifier(name)}")
+  }
+
+  fn rollback_to(self, name: String) -> ! {
+    self.run("rollback to savepoint {identifier(name)}")
+  }
+
+  fn release_savepoint(self, name: String) -> ! {
+    self.run("release savepoint {identifier(name)}")
+  }
+
+  /*
+    Runs `work` in a transaction: committed if it succeeds, rolled back if
+    it fails (and its failure passes up, unchanged). The way to write a
+    transaction that can't be left open by mistake:
+
+      db.transaction(fn(tx) -> ! {
+        tx.exec("update accounts set cents = cents - $1 where id = $2", [amount, from])
+        tx.exec("update accounts set cents = cents + $1 where id = $2", [amount, to])
+      })
+
+    On a pool, the whole transaction runs on one borrowed connection.
+  */
+  fn transaction[T](self, work: fn(Conn) -> T!) -> T! {
+    self.transaction_from("begin", channel(1), work)
+  }
+
+  // `transaction` at an isolation level.
+  fn transaction_with[T](self, isolation: Isolation, work: fn(Conn) -> T!) -> T! {
+    let start = match isolation {
+      ReadCommitted -> "begin isolation level read committed"
+      RepeatableRead -> "begin isolation level repeatable read"
+      Serializable -> "begin isolation level serializable"
+    }
+    self.transaction_from(start, channel(1), work)
+  }
+
+  // `ended` gets the connection's state after the commit.
+  @sql(start)
+  private fn transaction_from[T](self, start: String, ended: Channel[Int], work: fn(Conn) -> T!) -> T! {
+    // A transaction needs one connection from start to end.
+    match self.link {
+      Pooled(box) -> {
+        let c = self.borrow_for(box)
+        let out: T! = c.transaction_from(start, ended, work)
+        match out {
+          err(e) -> c.give_back_after(box, e)
+          _ -> c.give_back_as(box, ended.receive() ?? 0)
+        }
+        return out
+      }
+      _ -> {}
+    }
+
+    self.run(start)
+
+    let out: T! = work(self)
+    match out {
+      // Undo, then fail with the same error. If even the rollback can't
+      // reach the server, the server undoes it when the connection drops.
+      err(_) -> self.run("rollback") catch _ {}
+      _ -> ended.send(self.run_whole("commit")?.state)
+    }
+    out
+  }
+
+  // Where the connection stands.
+  fn status(self) -> Status! {
+    match self.link {
+      Pooled(_) -> return Idle
+      _ -> {}
+    }
+
+    self.link.send(sync(), after(self.cfg.timeout))
+
+    let batch = self.link.receive(empty(), [90], after(self.cfg.timeout), self.key_of())
+    let state = batch.msgs[batch.msgs.len() - 1].body.byte(0)
+
+    // ReadyForQuery's one byte: I(dle), T(ransaction), E(rror).
+    if state == 84 {
+      return InTransaction
+    }
+    if state == 69 {
+      return FailedTransaction
+    }
+    Idle
+  }
+}

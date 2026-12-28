@@ -1,0 +1,200 @@
+/*
+  An open connection (or a pool, which is one too): `connect`, and the ways
+  to run SQL: query, one, exec and run. The rest of what a connection does
+  is in the files imported here, one per topic: importing them makes their
+  functions a part of every Conn.
+*/
+
+import time
+import connection.addresses.{parse_url}
+import connection.deadlines.{after}
+import connection.links.{Link}
+import connection.settings.{Config}
+import connection.tracing.{Tracer}
+import connection.wire.{empty, message}
+import connection.{cancelling}
+import pool.pooling.{Ask}
+import pool.{lending}
+import queries.answers.{only}
+import queries.kept.{Kept}
+import queries.{asking, copying, notifications, statements, transactions}
+import rows.blocks.{Block}
+import rows.rows.{Row}
+
+// An open connection to a database.
+type Conn {
+  link: Link
+  cfg: Config
+
+  // What the server sent at login: the key a cancel request names this
+  // session by, and the server's version ("17.2").
+  pid: Int
+  key: Int
+  version: String
+
+  // Lent by a pool: its number there, and the pool's mailbox to give it
+  // back to. -1 and none for a connection of its own.
+  lent: Int
+  home: Channel[Ask]?
+
+  // It was resting in the pool, and may have died there: see `borrow`.
+  rested: Bool
+
+  // Who hears about each statement (see `traced`): none for nobody.
+  tracer: Tracer?
+
+  // The statements the server keeps for it, in groups. Each group is one
+  // message in a channel, which every copy of the connection takes, reads
+  // and puts back.
+  kept: List[Channel[Kept]]
+
+  // The server's version, as it says it: "17.2", "16.6 (Debian 16.6-1)".
+  fn server_version(self) -> String {
+    self.version
+  }
+
+  // A copy of the connection that waits at most `ms` milliseconds for each
+  // answer (0: as long as it takes). Past it, the statement is cancelled on
+  // the server and the call fails with Unavailable.
+  fn with_timeout(self, ms: Int) -> Conn {
+    var c = self
+    c.cfg.timeout = if ms > 0 { ms } else { 0 }
+    c
+  }
+
+  // Closes the connection, telling the server. Closing a pool closes every
+  // connection it holds; closing a connection borrowed from a pool gives it
+  // back instead (see `acquire`).
+  fn close(self) {
+    match self.home {
+      some(box) -> {
+        self.give_back(box)
+        return
+      }
+      none -> {}
+    }
+
+    match self.link {
+      Pooled(box) -> box.send(pooling.Shut)
+      _ -> {
+        // Terminate (X), so the server doesn't log a lost connection.
+        self.link.send(message(88, empty()), after(self.cfg.timeout)) catch gone {}
+        self.link.shut()
+      }
+    }
+  }
+
+  // Runs one statement with its values ($1, $2, ...; none is NULL) and gives
+  // its rows.
+  @sql(sql)
+  @values(params, postgres)
+  @fills(blocks)
+  fn query(self, sql: String, params: List[String?]) -> List[Row]! {
+    self.ask(sql, params, false)?.rows()
+  }
+
+  // Runs one statement and gives its only row: NotFound when it gives none,
+  // Conflict when it gives more than one.
+  @sql(sql)
+  @values(params, postgres)
+  @fills(one_block)
+  fn one(self, sql: String, params: List[String?]) -> Row! {
+    only(self.ask(sql, params, false)?)?.rows()[0]
+  }
+
+  // The rows of `query` and of `one` as the server sent them, for the code
+  // that fills a type of yours (`let users: List[User] = db.query(...)`).
+  @sql(sql)
+  fn blocks(self, sql: String, params: List[String?]) -> List[Block]! {
+    self.ask(sql, params, true)?.blocks
+  }
+
+  @sql(sql)
+  fn one_block(self, sql: String, params: List[String?]) -> List[Block]! {
+    only(self.ask(sql, params, true)?)?.blocks
+  }
+
+  // Runs one statement with its values and gives how many rows it changed
+  // (inserted, updated or deleted).
+  @sql(sql)
+  @values(params, postgres)
+  fn exec(self, sql: String, params: List[String?]) -> Int! {
+    self.ask(sql, params, false)?.affected
+  }
+
+  // Runs SQL without values: one statement or several, separated by `;`
+  // (migrations, settings). Gives how many rows the last one changed.
+  @sql(sql)
+  fn run(self, sql: String) -> Int! {
+    match self.link {
+      Pooled(box) -> {
+        let c = self.borrow_for(box)
+        let out = c.run_whole(sql) catch e {
+          c.give_back_after(box, e)
+          return e
+        }
+        c.give_back_as(box, out.state)
+        return out.affected
+      }
+      _ -> {}
+    }
+    self.run_whole(sql)?.affected
+  }
+}
+
+/*
+  Connects to the database at `url`:
+
+    postgres://user:password@host:port/database?sslmode=require
+
+  Settings after `?`:
+
+    sslmode            prefer (the default: TLS when the server offers it),
+                       require (TLS or nothing), or disable
+    sslrootcert        a PEM file of certificate authorities to trust,
+                       instead of the system's
+    connect_timeout    seconds to reach the server and log in
+    statement_timeout  milliseconds a statement may run (the server stops it)
+    statement_cache    how many statements each connection remembers, to run
+                       the ones that repeat faster (256; 0 for none)
+    timeout            milliseconds BinX waits for each answer; past it, the
+                       statement is cancelled and the call fails
+    application_name   shown in pg_stat_activity (default: binx)
+    search_path        the schemas names are looked up in, like
+                       `app,public` (the server's default otherwise)
+*/
+fn connect(url: String) -> Conn! {
+  parse_url(url).open()
+}
+
+// ================================================================ values
+
+// Parameters travel as text, the way PostgreSQL reads them. For most values
+// that's just "{value}"; these write the rest. They are in Conn's own file
+// because the compiler looks for them there: `where day = {day}` in a query
+// becomes a call to time_text.
+
+// Bytes for a bytea parameter.
+fn bytea(b: Bytes) -> String {
+  "\\x{b.hex()}"
+}
+
+// A list for an array parameter: `where id = any($1)`, with
+// postgres.array(["1", "2"]). none is NULL.
+fn array(items: List[String?]) -> String {
+  var parts: List[String] = []
+
+  for item in items {
+    match item {
+      none -> parts.push("NULL")
+      some(s) -> parts.push("\"{s.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+    }
+  }
+
+  "\{{parts.join(",")}\}"
+}
+
+// A moment as PostgreSQL reads it, whatever the session's time zone.
+fn time_text(t: time.Time) -> String {
+  t.iso()
+}

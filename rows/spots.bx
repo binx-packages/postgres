@@ -1,0 +1,51 @@
+/*
+  Where each value is in the rows that arrived.
+*/
+
+// Where each value of the rows (DataRow, D) in a piece starts; -1 for NULL.
+type Rows {
+  at: List[Int] = []
+
+  // After the last whole row read.
+  next: Int = 0
+
+  // A row whose lengths don't add up.
+  broken: Bool = false
+
+  // Reads the rows that follow each other from `from` on.
+  var fn read(self, buf: Bytes, from: Int) {
+    let end = buf.len()
+    var at = from
+
+    while end - at >= 7 and buf.byte(at) == 68 {
+      let next = at + 1 + buf.int32_be(at + 1)
+      if next > end {
+        break
+      }
+
+      // How many values, then each one's length and bytes.
+      var p = at + 7
+      for _ in 0..buf.int16_be(at + 5) {
+        if p + 4 > next {
+          self.broken = true
+          return
+        }
+        let n = buf.int32_be(p)
+        p += 4
+        if n < 0 {
+          self.at.push(-1)
+        } else {
+          self.at.push(p)
+          p += n
+        }
+      }
+      if p != next {
+        self.broken = true
+        return
+      }
+      at = next
+    }
+
+    self.next = at
+  }
+}

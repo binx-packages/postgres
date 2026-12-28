@@ -1,0 +1,61 @@
+/*
+  A connection taken from a pool, and given back.
+*/
+
+import connection.connections.{Conn}
+import pool.pooling.{Ask, borrow}
+
+extend Conn {
+  // Takes a connection of the pool for yourself: for a prepared statement, a
+  // cancel, or several calls in a row on one connection. Give it back with
+  // `close()`.
+  fn acquire(self) -> Conn! {
+    match self.link {
+      Pooled(box) -> self.borrow_for(box)
+      _ -> Invalid("postgres: acquire takes a connection from a pool (postgres.pool)")
+    }
+  }
+
+  // After a failure: a connection the failure broke goes back to be
+  // closed; any other is given back as usual.
+  fn give_back_after(self, box: Channel[Ask], e: Error) {
+    match e.fields["broken"] {
+      some(_) -> box.send(pooling.Give(self.lent, false))
+      none -> self.give_back(box)
+    }
+  }
+
+  // Borrows a connection for `db`'s work: it reports to `db`'s tracer.
+  fn borrow_for(self, box: Channel[Ask]) -> Conn! {
+    var c = borrow(box)?
+    c.tracer = self.tracer
+    c
+  }
+
+  // Gives it back after an answer, which ended by saying where the
+  // connection stands (73: idle): the server isn't asked again.
+  private fn give_back_as(self, box: Channel[Ask], state: Int) {
+    if state == 73 {
+      box.send(pooling.Give(self.lent, true))
+    } else {
+      self.give_back(box)
+    }
+  }
+
+  // Gives a borrowed connection back: idle again if it's healthy (after
+  // rolling back a transaction left open), closed if it's broken.
+  fn give_back(self, box: Channel[Ask]) {
+    // Without its tracer: rolling back for the pool isn't your statement.
+    let mine = Conn(self.link, self.cfg, self.pid, self.key, self.version, -1, none, false, none, self.kept)
+
+    let healthy = match mine.status() {
+      ok(status) -> match status {
+        Idle -> true
+        _ -> (mine.run("rollback") catch failed { -1 }) >= 0
+      }
+      err(_) -> false
+    }
+
+    box.send(pooling.Give(self.lent, healthy))
+  }
+}

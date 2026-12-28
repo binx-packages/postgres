@@ -1,0 +1,153 @@
+/*
+  Many rows as the server sent them, for the code that fills a type of
+  yours.
+*/
+
+import math
+import time
+import rows.arrays.{array_json}
+import rows.columns.{Columns, type_name}
+import rows.texts.{binary_text, bytea_text}
+import rows.times.{moment_at, text_moment}
+
+/*
+  Many rows in the form the server sent them, for the code that fills a type
+  of yours (`let users: List[User] = db.query(...)`): nothing is made for a
+  row, or for a value that isn't read. A value is read by its row and
+  column.
+*/
+type Block {
+  cols: Columns
+
+  // What came from the server, and where each value starts in it, one row
+  // after the other: -1 for NULL. Its length is the 4 bytes before it.
+  data: Bytes
+  at: List[Int]
+
+  // How many rows.
+  fn size(self) -> Int {
+    self.cols.count == 0 ? 0 : self.at.len() / self.cols.count
+  }
+
+  // Where the column `name` is; -1 when there is none.
+  fn place(self, name: String) -> Int {
+    self.cols.place(name)
+  }
+
+  // How every value of a column can be read, NULL apart: 1 with int_now, 2
+  // with bool_now, 4 with float_now; 0 for no such way.
+  fn direct(self, column: Int) -> Int {
+    let t = self.cols.kind(column)
+    if t == 16 {
+      return 2
+    }
+    if not self.cols.binary(column) {
+      return 0
+    }
+    if t == 20 or t == 21 or t == 23 {
+      return 1
+    }
+    t == 701 ? 4 : 0
+  }
+
+  @inline
+  fn int_now(self, spot: Int, _column: Int) -> Int {
+    let size = self.data.int32_be(spot - 4)
+    if size == 8 {
+      return self.data.int64_be(spot)
+    }
+    size == 4 ? self.data.int32_be(spot) : self.data.int16_be(spot)
+  }
+
+  // One byte: t and f as text, 1 and 0 as binary.
+  @inline
+  fn bool_now(self, spot: Int, _column: Int) -> Bool {
+    let b = self.data.byte(spot)
+    b == 116 or b == 1
+  }
+
+  @inline
+  fn float_now(self, spot: Int, _column: Int) -> Float {
+    math.float_from_bits(self.data.int64_be(spot))
+  }
+
+  // Where a value is; -1 when it's empty (NULL).
+  @inline
+  fn spot(self, row: Int, column: Int) -> Int {
+    self.at[row * self.cols.count + column]
+  }
+
+  // A value as it came; none for NULL.
+  fn raw(self, row: Int, column: Int) -> Bytes? {
+    let p = self.spot(row, column)
+    p < 0 ? none : self.data.slice(p, p + self.data.int32_be(p - 4))
+  }
+
+  // The value of a spot as each type: none when it isn't one.
+  fn string_at(self, spot: Int, column: Int) -> String? {
+    self.text_at(spot, column)
+  }
+
+  private fn text_at(self, spot: Int, column: Int) -> String {
+    let v = self.data.slice(spot, spot + self.data.int32_be(spot - 4))
+    if not self.cols.binary(column) {
+      return v.to_string() ?? ""
+    }
+    binary_text(self.cols.kind(column), v)
+  }
+
+  fn int_at(self, spot: Int, column: Int) -> Int? {
+    self.text_at(spot, column).to_int()
+  }
+
+  fn float_at(self, spot: Int, column: Int) -> Float? {
+    self.text_at(spot, column).to_float()
+  }
+
+  fn decimal_at(self, spot: Int, column: Int) -> Decimal? {
+    self.text_at(spot, column).to_decimal()
+  }
+
+  fn bool_at(self, spot: Int, column: Int) -> Bool? {
+    let s = self.text_at(spot, column)
+    s == "t" or s == "f" ? s == "t" : none
+  }
+
+  fn bytes_at(self, spot: Int, column: Int) -> Bytes? {
+    let v = self.data.slice(spot, spot + self.data.int32_be(spot - 4))
+    if self.cols.binary(column) { v } else { bytea_text(v.to_string() ?? "") }
+  }
+
+  fn time_at(self, spot: Int, column: Int) -> time.Time? {
+    let t = self.cols.kind(column)
+    if self.cols.binary(column) and (t == 1184 or t == 1114 or t == 1082) {
+      return moment_at(t, self.data, spot)
+    }
+    text_moment(self.text_at(spot, column))
+  }
+
+  // JSON text, for a list, a Map or a type of yours: a json or jsonb
+  // column as it is, and an array as a JSON list.
+  fn json_at(self, spot: Int, column: Int) -> String? {
+    array_json(self.cols.kind(column), self.text_at(spot, column))
+  }
+
+  // Why a value can't fill `field`. It doesn't say what the value is:
+  // messages end up in logs, and it could be a password.
+  fn refused(self, spot: Int, column: Int, field: String, want: String) -> ! {
+    let name = self.cols.name(column)
+    if spot < 0 {
+      return Failed("postgres: column \"{name}\" is empty (NULL) in a row, and {field} must have a value")
+    }
+    return Failed("postgres: column \"{name}\" holds {type_name(self.cols.kind(column))} that can't be read as {want}, for {field}")
+  }
+
+  fn missing(self, name: String, field: String) -> ! {
+    return Failed("postgres: the query gives no column \"{name}\", which {field} needs (it gives {self.cols.names().join(", ")})")
+  }
+
+  // The names of the columns, in order.
+  fn columns_of(self) -> List[String] {
+    self.cols.names()
+  }
+}

@@ -3,6 +3,7 @@
 
 import net
 import postgres
+import connection.{wire}
 
 fn url(user: String, password: String, extra: String) -> String {
   "postgres://{user}:{password}@127.0.0.1:25432/shop{extra}"
@@ -314,11 +315,11 @@ fn against(port: Int, extra: String, answers: List[Bytes]) -> String {
 }
 
 fn auth(code: Int, rest: Bytes) -> Bytes {
-  postgres.message(82, postgres.int32(code) + rest)
+  wire.message(82, wire.int32(code) + rest)
 }
 
 fn ready() -> Bytes {
-  postgres.message(90, "I".to_bytes())
+  wire.message(90, "I".to_bytes())
 }
 
 fn nothing() -> Bytes {
@@ -335,14 +336,14 @@ fn test_servers_without_tls() {
 fn test_odd_logins() {
   let off = "?sslmode=disable"
   assert_eq(against(25511, off, [auth(7, nothing())]), "postgres: the server asks for a login method BinX doesn't support (code 7): use scram-sha-256, md5 or password in pg_hba.conf")
-  assert_eq(against(25512, off, [auth(10, postgres.cstr("SCRAM-SHA-256-PLUS") + postgres.zero())]), "postgres: the server offers no login method BinX knows (SCRAM-SHA-256-PLUS)")
-  assert_eq(against(25513, off, [auth(10, postgres.cstr("SCRAM-SHA-256") + postgres.zero()), auth(11, "r=someone-else,i=4096".to_bytes())]), "postgres: the server's SCRAM answer is not valid")
+  assert_eq(against(25512, off, [auth(10, wire.cstr("SCRAM-SHA-256-PLUS") + wire.zero())]), "postgres: the server offers no login method BinX knows (SCRAM-SHA-256-PLUS)")
+  assert_eq(against(25513, off, [auth(10, wire.cstr("SCRAM-SHA-256") + wire.zero()), auth(11, "r=someone-else,i=4096".to_bytes())]), "postgres: the server's SCRAM answer is not valid")
   assert_eq(against(25514, off, [nothing()]), "postgres: the server closed the connection")
-  assert_eq(against(25515, off, ["R".to_bytes() + postgres.int32(2)]), "postgres: the server sent a malformed message")
+  assert_eq(against(25515, off, ["R".to_bytes() + wire.int32(2)]), "postgres: the server sent a malformed message")
   assert_eq(against(25516, off, [auth(0, nothing()), nothing()]), "postgres: the server closed the connection")
-  let full = postgres.message(69, "SFATAL".to_bytes() + postgres.zero() + "C53300".to_bytes() + postgres.zero() + "Msorry, too many clients already".to_bytes() + postgres.zero() + postgres.zero())
+  let full = wire.message(69, "SFATAL".to_bytes() + wire.zero() + "C53300".to_bytes() + wire.zero() + "Msorry, too many clients already".to_bytes() + wire.zero() + wire.zero())
   assert_eq(against(25517, off, [auth(0, nothing()) + full]), "postgres: sorry, too many clients already [53300]")
-  assert_eq(against(25518, off, [postgres.message(69, postgres.zero())]), "postgres: error [?????]")
+  assert_eq(against(25518, off, [wire.message(69, wire.zero())]), "postgres: error [?????]")
 }
 
 // A pretend server that knows SCRAM but not the password: it can't prove
@@ -352,7 +353,7 @@ fn impostor(l: net.Listener) {
     none -> {}
     some(c) -> {
       let _ = c.read_bytes()
-      c.write_bytes(auth(10, postgres.cstr("SCRAM-SHA-256") + postgres.zero()))
+      c.write_bytes(auth(10, wire.cstr("SCRAM-SHA-256") + wire.zero()))
       let first = c.read_bytes() ?? nothing()
       // The client's nonce: the last 24 characters of "n,,n=,r=<nonce>".
       let nonce = first.slice(first.len() - 24, first.len()).to_string() ?? ""

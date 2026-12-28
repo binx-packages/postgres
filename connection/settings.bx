@@ -1,0 +1,114 @@
+/*
+  What an address says, one setting after the other.
+*/
+
+import connection.addresses.{Place}
+import connection.{opening}
+
+// What `connect` understood from the address.
+type Config {
+  host: String
+  port: Int
+  user: String
+
+  // Never written out: `dump(cfg)` and logs show [hidden].
+  #[Sensitive]
+  password: String
+
+  database: String
+  ssl: String
+  ca: String
+  application: String
+
+  // Time limits in milliseconds; 0 waits as long as it takes.
+  connect_timeout: Int      // reaching the server and logging in
+  statement_timeout: Int    // enforced by the server, per statement
+  timeout: Int              // how long BinX waits for each answer
+
+  // The schemas a name is looked up in ("" for the server's default).
+  search_path: String
+
+  // Every server in the address (host1:5432,host2:5432), tried in order;
+  // the first is also `host` and `port`.
+  hosts: List[Place]
+
+  // Which server will do (libpq's target_session_attrs): any, read-write,
+  // read-only, primary, standby or prefer-standby.
+  session: String
+
+  // load_balance_hosts=random: the servers in a random order, so
+  // connections spread over them.
+  balance: Bool
+
+  // How many statements a connection remembers, to run the ones that repeat
+  // without sending and planning them again. 0: none.
+  statement_cache: Int = 256
+
+  // One setting from the address.
+  fn setting(self, key: String, value: String) -> Config! {
+    var c = self
+
+    if key == "sslmode" {
+      if value == "disable" or value == "prefer" or value == "require" {
+        c.ssl = value
+      } else if value == "verify-ca" or value == "verify-full" {
+        // BinX always checks the certificate fully.
+        c.ssl = "require"
+      } else {
+        return Invalid("postgres: sslmode must be disable, prefer or require, not \"{value}\"")
+      }
+
+    } else if key == "sslrootcert" {
+      c.ca = value
+
+    } else if key == "application_name" {
+      c.application = value
+
+    } else if key == "search_path" {
+      c.search_path = value
+
+    } else if key == "target_session_attrs" {
+      let known = match value {
+        "any" -> true
+        "read-write" -> true
+        "read-only" -> true
+        "primary" -> true
+        "standby" -> true
+        "prefer-standby" -> true
+        _ -> false
+      }
+      if not known {
+        return Invalid("postgres: target_session_attrs must be any, read-write, read-only, primary, standby or prefer-standby, not \"{value}\"")
+      }
+      c.session = value
+
+    } else if key == "load_balance_hosts" {
+      if value != "disable" and value != "random" {
+        return Invalid("postgres: load_balance_hosts must be disable or random, not \"{value}\"")
+      }
+      c.balance = value == "random"
+
+    } else if key == "connect_timeout" or key == "statement_timeout" or key == "timeout" or key == "statement_cache" {
+      let n = value.to_int() ?? -1
+      if n < 0 {
+        return Invalid("postgres: {key} must be a whole number, not \"{value}\"")
+      }
+
+      if key == "connect_timeout" {
+        // In seconds, as libpq reads it.
+        c.connect_timeout = n * 1000
+      } else if key == "statement_timeout" {
+        c.statement_timeout = n
+      } else if key == "statement_cache" {
+        c.statement_cache = n
+      } else {
+        c.timeout = n
+      }
+
+    } else {
+      return Invalid("postgres: unknown setting \"{key}\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name, search_path, target_session_attrs, load_balance_hosts, statement_cache)")
+    }
+
+    c
+  }
+}

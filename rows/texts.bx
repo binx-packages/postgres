@@ -1,0 +1,165 @@
+/*
+  Binary values written the way PostgreSQL writes their text form.
+*/
+
+import math
+import connection.wire.{hex, octets}
+
+// A float8 as PostgreSQL writes it: 2 (not 2.0), 1.5e-07, 1e+15, Infinity.
+private fn float_text(x: Float) -> String {
+  if x.is_nan() {
+    return "NaN"
+  }
+
+  let sign = x < 0.0 ? "-" : ""
+  if x == x + x and x != 0.0 {
+    return "{sign}Infinity"
+  }
+
+  var text = "{x}"
+  if text.ends_with(".0") {
+    text = text.slice(0, text.len() - 2)
+  }
+
+  // From 1e+15 on, it has an exponent there.
+  if x.abs() >= 1e15 and not text.contains("e") {
+    var digits = text.slice(sign.len(), text.len())
+    while digits.ends_with("0") {
+      digits = digits.slice(0, digits.len() - 1)
+    }
+    let more = digits.len() > 1 ? "." : ""
+    return "{sign}{digits.slice(0, 1)}{more}{digits.slice(1, digits.len())}e+15"
+  }
+
+  // And an exponent has its sign and two digits.
+  match text.find("e") {
+    none -> text
+    some(at) -> {
+      let below = text.slice(at + 1, at + 2) == "-"
+      let power = text.slice(below ? at + 2 : at + 1, text.len()).pad_left(2, "0")
+      "{text.slice(0, at)}e{below ? "-" : "+"}{power}"
+    }
+  }
+}
+
+// A binary value written the way PostgreSQL writes its text form.
+fn binary_text(t: Int, v: Bytes) -> String {
+  if t == 16 {
+    return if v.byte(0) == 1 { "t" } else { "f" }
+  }
+  if t == 20 {
+    return "{v.int64_be(0)}"
+  }
+  if t == 23 {
+    return "{v.int32_be(0)}"
+  }
+  if t == 21 {
+    return "{v.int16_be(0)}"
+  }
+  if t == 701 {
+    return float_text(math.float_from_bits(v.int64_be(0)))
+  }
+  if t == 17 {
+    return "\\x{v.hex()}"
+  }
+  if t == 2950 {
+    let h = v.hex()
+    return "{h.slice(0, 8)}-{h.slice(8, 12)}-{h.slice(12, 16)}-{h.slice(16, 20)}-{h.slice(20, 32)}"
+  }
+
+  if t == 1082 {
+    // A date: days since 2000-01-01; the largest and smallest numbers are
+    // infinity and -infinity.
+    let days = v.int32_be(0)
+    if days == 2147483647 {
+      return "infinity"
+    }
+    if days == -2147483648 {
+      return "-infinity"
+    }
+    return civil(days + 10957)
+  }
+
+  // timestamp (1114) and timestamptz (1184): microseconds since 2000.
+  let us = v.int64_be(0)
+  if us == 9223372036854775807 {
+    return "infinity"
+  }
+  if us == -9223372036854775807 - 1 {
+    return "-infinity"
+  }
+
+  let since = us + 946684800000000
+  let days = floor_div(since, 86400000000)
+  let of_day = since - days * 86400000000
+  let secs = of_day / 1000000
+  let micros = of_day % 1000000
+
+  var text = "{civil(days)} {two(secs / 3600)}:{two(secs / 60 % 60)}:{two(secs % 60)}"
+
+  // The fraction, without its trailing zeros (as PostgreSQL writes it).
+  if micros > 0 {
+    var f = "{micros + 1000000}".slice(1, 7)
+    while f.ends_with("0") {
+      f = f.slice(0, f.len() - 1)
+    }
+    text = "{text}.{f}"
+  }
+
+  if t == 1184 {
+    text = "{text}+00"
+  }
+  text
+}
+
+// A day (days since 1970-01-01) as YYYY-MM-DD, with " BC" before year 1.
+// Howard Hinnant's civil_from_days, which works for any day.
+private fn civil(days: Int) -> String {
+  let z = days + 719468
+  let era = floor_div(z, 146097)
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+
+  let day = doy - (153 * mp + 2) / 5 + 1
+  let month = if mp < 10 { mp + 3 } else { mp - 9 }
+  let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+
+  if year <= 0 {
+    return "{four(1 - year)}-{two(month)}-{two(day)} BC"
+  }
+  "{four(year)}-{two(month)}-{two(day)}"
+}
+
+// Division that rounds down, for negative numbers too (-1 / 2 is -1).
+private fn floor_div(a: Int, b: Int) -> Int {
+  let q = a / b
+  if a % b != 0 and (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+private fn two(n: Int) -> String {
+  if n < 10 { "0{n}" } else { "{n}" }
+}
+
+private fn four(n: Int) -> String {
+  var s = "{n}"
+  while s.len() < 4 {
+    s = "0" + s
+  }
+  s
+}
+
+// The bytes that a bytea's text form says: \\x, then two hex digits each.
+fn bytea_text(s: String) -> Bytes? {
+  if not s.starts_with("\\x") or s.len() % 2 != 0 {
+    return none
+  }
+  var out: List[Int] = []
+  var at = 2
+  while at < s.len() {
+    out.push(hex(s.byte(at)) * 16 + hex(s.byte(at + 1)))
+    at += 2
+  }
+  octets(out)
+}

@@ -1,0 +1,111 @@
+/*
+  LISTEN and NOTIFY.
+*/
+
+import connection.connections.{Conn, connect}
+import connection.deadlines.{after}
+import connection.wire.{cstring, empty, split}
+import queries.names.{identifier}
+
+// A NOTIFY that arrived: on which channel, what it carries, and the server
+// process that sent it.
+type Notification {
+  channel: String
+  payload: String
+  pid: Int
+}
+
+// What `postgres.listen` gives: the notifications as they arrive. Its own
+// process owns the connection; `listener.stop()` ends both.
+type Listener {
+  notes: Channel[Notification]
+  quit: Channel[Int]
+
+  // Stops listening, and closes the connection (within half a second).
+  fn stop(self) {
+    self.quit.send(1)
+  }
+}
+
+/*
+  Listens on `channels` with a connection of its own, owned by a new
+  process. Each notification arrives on `listener.notes`:
+
+    let orders = postgres.listen(url, ["new_orders"])
+    for note in orders.notes {
+      print("order {note.payload}")
+    }
+
+  The channel closes when the connection is lost, or after `stop()`.
+*/
+fn listen(url: String, channels: List[String]) -> Listener! {
+  let db = connect(url)
+
+  for ch in channels {
+    db.run("listen {identifier(ch)}") catch e {
+      db.close()
+      return e
+    }
+  }
+
+  let notes: Channel[Notification] = channel()
+  let quit: Channel[Int] = channel()
+  spawn db.deliver(notes, quit)
+
+  Listener(notes, quit)
+}
+
+extend Conn {
+  // Sends a notification on `channel` to every connection listening there.
+  // It's delivered when the transaction it's in commits (at once outside one).
+  fn notify(self, channel: String, payload: String) -> ! {
+    self.exec("select pg_notify($1, $2)", [channel, payload])
+  }
+
+  // The listening process. Closing the channel, last of all, tells whoever
+  // reads it that nothing more will come.
+  fn deliver(self, notes: Channel[Notification], quit: Channel[Int]) {
+    self.pass_on(notes, quit)
+    self.close()
+    notes.close()
+  }
+
+  // Waits on the connection and passes each NotificationResponse (A) on,
+  // looking twice a second whether it should stop.
+  private fn pass_on(self, notes: Channel[Notification], quit: Channel[Int]) {
+    var buf = empty()
+
+    while true {
+      // Asked to stop?
+      match quit.receive_within(0).value() {
+        some(_) -> return
+        none -> {}
+      }
+
+      // Up to half a second for the server, then look at `quit` again.
+      let chunk = self.link.recv(after(500)) catch quiet {
+        continue
+      }
+
+      // none: the server closed the connection.
+      match chunk {
+        none -> return
+        some(c) -> buf = if buf.len() == 0 { c } else { buf + c }
+      }
+
+      let got = split(buf, []) catch bad {
+        return
+      }
+      buf = got.rest
+
+      // NotificationResponse (A): the sender's pid, the channel, the payload.
+      for m in got.msgs {
+        if m.kind == 65 {
+          let name = cstring(m.body, 4)
+          let payload = cstring(m.body, 4 + name.len() + 1)
+          notes.send(Notification(name, payload, m.body.int32_be(0)))
+        }
+      }
+    }
+  }
+}

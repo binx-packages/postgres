@@ -1,0 +1,89 @@
+/*
+  Arrays: from PostgreSQL's text form to items, and to JSON.
+*/
+
+import json
+import connection.wire.{has}
+import rows.rows.{wrong}
+import rows.times.{text_moment}
+
+// A column's text as JSON: an array becomes a list, of numbers, booleans,
+// moments or texts; anything else is JSON already, or isn't.
+fn array_json(t: Int, s: String) -> String {
+  if not s.starts_with("\{") or t == 114 or t == 3802 {
+    return s
+  }
+
+  // smallint, integer, bigint, real, double precision and numeric.
+  let number = has([1005, 1007, 1016, 1021, 1022, 1231], t)
+  let moments = has([1115, 1182, 1185], t)
+
+  var out: List[String] = []
+  for item in parse_array("", s) {
+    out.push(match item {
+      none -> "null"
+      some(v) -> {
+        if number {
+          v
+        } else if t == 1000 {
+          v == "t" ? "true" : "false"
+        } else if moments {
+          match text_moment(v) {
+            some(m) -> json.encode(m)
+            none -> json.encode(v)
+          }
+        } else {
+          json.encode(v)
+        }
+      }
+    })
+  }
+  "[{out.join(",")}]"
+}
+
+// An array's text form, in one dimension: {a,"b c",NULL}.
+fn parse_array(name: String, s: String) -> List[String?] {
+  if not s.starts_with("\{") or not s.ends_with("\}") {
+    let _ = wrong(name, s, "an array")
+  }
+
+  var items: List[String?] = []
+  let inner = s.slice(1, s.len() - 1)
+  if inner == "" {
+    return items
+  }
+
+  var at = 0
+  while at <= inner.len() {
+    if at < inner.len() and inner.byte(at) == 123 {
+      let _ = wrong(name, s, "a one-dimensional array")
+    }
+
+    if at < inner.len() and inner.byte(at) == 34 {
+      // "Quoted", with \" and \\ inside.
+      var out: List[Int] = []
+      at += 1
+      while inner.byte(at) != 34 {
+        if inner.byte(at) == 92 {
+          at += 1
+        }
+        out.push(inner.byte(at))
+        at += 1
+      }
+      items.push(String.from_bytes(out) ?? "")
+      at += 2
+
+    } else {
+      // Unquoted, up to the next comma. NULL is none.
+      var end = at
+      while end < inner.len() and inner.byte(end) != 44 {
+        end += 1
+      }
+      let item = inner.slice(at, end)
+      items.push(if item == "NULL" { none } else { item })
+      at = end + 1
+    }
+  }
+
+  items
+}

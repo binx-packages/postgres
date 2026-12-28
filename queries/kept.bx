@@ -1,0 +1,125 @@
+/*
+  The statements the server keeps for a connection, so the ones that
+  repeat aren't read and planned again.
+*/
+
+import gzip
+import queries.answers.{Outcome}
+import queries.binding.{bind_head, run_it}
+import rows.columns.{Columns}
+
+// A statement of a connection: the name the server keeps it under ("" when
+// it was seen once, and isn't kept), its columns, and what a run sends after
+// the values (empty until the columns are known).
+type Plan {
+  sql: String
+  name: String = ""
+  cols: Columns = Columns(0, "".to_bytes(), false)
+  end: Bytes = "".to_bytes()
+
+  // What a run starts with (see `bind_head`).
+  head: Bytes = "".to_bytes()
+}
+
+// A group of them. They're in groups because taking one out and putting it
+// back copies the whole group: a query copies a few, not all of them.
+type Kept {
+  plans: List[Plan] = []
+
+  // Names to close, with the next message to the server.
+  closing: List[String] = []
+
+  // The start of the names it gives, and the number of the last one.
+  names: String = ""
+  last: Int = 0
+
+  fn find(self, sql: String) -> Int {
+    var at = self.plans.len() - 1
+    while at >= 0 and self.plans[at].sql != sql {
+      at -= 1
+    }
+    at
+  }
+
+  // Remembers one more. When there are `most`, the oldest that was seen only
+  // once goes, or the oldest: statements that never repeat don't push out
+  // the ones that do.
+  var fn add(self, sql: String, most: Int) {
+    if self.plans.len() >= most {
+      var out = 0
+      for i in 0..self.plans.len() {
+        if self.plans[i].name == "" {
+          out = i
+          break
+        }
+      }
+      if self.plans[out].name != "" {
+        self.closing.push(self.plans[out].name)
+      }
+      self.plans.remove_at(out)
+    }
+    self.plans.push(Plan(sql))
+  }
+
+  // Gives the plan at `at` the next name.
+  var fn name_it(self, at: Int) {
+    self.last += 1
+    self.plans[at].name = "{self.names}{self.last}"
+  }
+}
+
+// Room for `most` statements: up to 32 groups.
+fn nothing_kept(most: Int) -> List[Channel[Kept]] {
+  var groups: List[Channel[Kept]] = []
+  for i in 0..(most < 32 ? most : 32) {
+    let box: Channel[Kept] = channel(1)
+    box.send(Kept(names: "binx_{i}_"))
+    groups.push(box)
+  }
+  groups
+}
+
+// The group a statement is in.
+fn group_for(groups: List[Channel[Kept]], sql: String) -> Channel[Kept] {
+  groups[gzip.crc32c(sql.to_bytes(), 0) % groups.len()]
+}
+
+// What a run with a kept statement says about it: its columns, or that the
+// server doesn't have it. (When another process has the group right now, it
+// stays as it was, and the next run finds out.)
+fn learned(group: Channel[Kept], sql: String, name: String, out: Outcome) {
+  match group.receive_within(0).value() {
+    none -> {}
+    some(k) -> {
+      var kept = k
+      let at = kept.find(sql)
+      if at >= 0 and kept.plans[at].name == name {
+        if not out.parsed {
+          kept.plans[at] = Plan(sql)
+        } else if out.problem.len() == 0 {
+          kept.plans[at] = Plan(sql, name, out.cols, out.cols.best_forms() + run_it(), bind_head(name))
+        }
+      }
+      group.send(kept)
+    }
+  }
+}
+
+// A statement the server no longer has, or (`close`) has in a form that no
+// longer works.
+fn forget(group: Channel[Kept], sql: String, close: Bool) {
+  match group.receive_within(0).value() {
+    none -> {}
+    some(k) -> {
+      var kept = k
+      let at = kept.find(sql)
+      if at >= 0 {
+        if close {
+          kept.closing.push(kept.plans[at].name)
+        }
+        kept.plans[at] = Plan(sql)
+      }
+      group.send(kept)
+    }
+  }
+}

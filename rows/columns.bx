@@ -1,0 +1,148 @@
+/*
+  The columns of an answer: their names, types and forms.
+*/
+
+import connection.wire.{Writer, cstring, empty, has}
+
+/*
+  The columns of an answer, packed in one piece of memory, since a connection
+  keeps many and copies them often. 12 bytes for each: its type (4), the form
+  that's quickest to read (1: 1 for binary, where BinX reads that type's; 0
+  for text), after the first letter of its name (1), and the name's length (2)
+  and place (4). Then the names.
+*/
+type Columns {
+  count: Int
+  data: Bytes
+
+  // The answer has them in the quickest form; otherwise it's all text.
+  quick: Bool
+
+  @inline
+  fn kind(self, i: Int) -> Int {
+    self.data.int32_be(12 * i)
+  }
+
+  @inline
+  fn binary(self, i: Int) -> Bool {
+    self.quick and self.data.byte(12 * i + 5) == 1
+  }
+
+  fn name(self, i: Int) -> String {
+    let at = self.data.int32_be(12 * i + 8)
+    self.data.slice(at, at + self.data.uint16_be(12 * i + 6)).to_string() ?? ""
+  }
+
+  fn names(self) -> List[String] {
+    var out: List[String] = []
+    for i in 0..self.count {
+      out.push(self.name(i))
+    }
+    out
+  }
+
+  // Where the column `name` is; -1 when there is none. (The last one, when
+  // two have the same name, as in a `Row`.)
+  fn place(self, name: String) -> Int {
+    // Every query that fills a type looks for each of its columns, so the
+    // first letter rules out most without looking further. (PostgreSQL has
+    // no column without a name.)
+    let first = name == "" ? -1 : name.byte(0)
+    var at = self.count - 1
+    while at >= 0 {
+      if self.data.byte(12 * at + 4) == first and self.data.uint16_be(12 * at + 6) == name.len() and self.is_named(at, name) {
+        return at
+      }
+      at -= 1
+    }
+    -1
+  }
+
+  // Is `name`, as long as the name of column `i` and with the same first
+  // letter, that name? Compared where it is.
+  private fn is_named(self, i: Int, name: String) -> Bool {
+    let size = name.len()
+    let from = self.data.int32_be(12 * i + 8)
+    var k = 1
+    while k < size and self.data.byte(from + k) == name.byte(k) {
+      k += 1
+    }
+    k == size
+  }
+
+  // The same, for an answer that has them in the quickest form.
+  fn quickly(self) -> Columns {
+    Columns(self.count, self.data, true)
+  }
+
+  // That form of each, as Bind asks for them.
+  fn best_forms(self) -> Bytes {
+    var out = Writer()
+    out.int16(self.count)
+    for i in 0..self.count {
+      out.int16(self.data.byte(12 * i + 5))
+    }
+    out.done()
+  }
+}
+
+fn no_columns() -> Columns {
+  Columns(0, empty(), false)
+}
+
+fn describe_columns(body: Bytes) -> Columns {
+  let count = body.int16_be(0)
+  var head = Writer()
+  var names = Writer()
+  var at = 2
+
+  for _ in 0..count {
+    let name = cstring(body, at)
+    at += name.len() + 1
+
+    // After the name: table OID (4), column number (2), type OID (4),
+    // size (2), modifier (4), format (2).
+    let kind = body.int32_be(at + 6)
+    at += 18
+
+    head.int32(kind)
+    head.byte(name.len() > 0 ? name.byte(0) : 0)
+    head.byte(if binary_type(kind) { 1 } else { 0 })
+    head.int16(name.len())
+    head.int32(12 * count + names.data.len())
+    names.text(name)
+  }
+
+  head.bytes(names.done())
+  Columns(count, head.done(), false)
+}
+
+// The types whose binary form BinX reads: bool (16), bytea (17), int8
+// (20), int2 (21), int4 (23), date (1082), timestamp (1114), timestamptz
+// (1184) and uuid (2950).
+private fn binary_type(t: Int) -> Bool {
+  has([16, 17, 20, 21, 23, 701, 1082, 1114, 1184, 2950], t)
+}
+
+// What a type is called in a message.
+fn type_name(t: Int) -> String {
+  match t {
+    16 -> "a boolean"
+    20 -> "a bigint"
+    21 -> "a smallint"
+    23 -> "an integer"
+    25 -> "text"
+    114 -> "json"
+    700 -> "a real"
+    701 -> "a double precision"
+    1042 -> "text"
+    1043 -> "text"
+    1082 -> "a date"
+    1114 -> "a timestamp"
+    1184 -> "a timestamptz"
+    1700 -> "a numeric"
+    2950 -> "a uuid"
+    3802 -> "jsonb"
+    _ -> "a value"
+  }
+}

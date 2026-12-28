@@ -1,0 +1,49 @@
+/*
+  Stopping a statement that runs, from another connection.
+*/
+
+import net
+import connection.connections.{Conn}
+import connection.wire.{int32}
+
+extend Conn {
+  // Asks the server to stop the statement this connection is running, from
+  // any process: that statement fails with Unavailable (SQLSTATE 57014), and
+  // the connection stays usable. Does nothing if none is running.
+  fn cancel(self) -> ! {
+    match self.key_of() {
+      some(k) -> k.send_cancel()
+      none -> Invalid("postgres: a pool runs statements on many connections: cancel one taken with db.acquire()")
+    }
+  }
+
+  fn key_of(self) -> Key? {
+    match self.link {
+      Pooled(_) -> none
+      _ -> Key(self.cfg.host, self.cfg.port, self.pid, self.key)
+    }
+  }
+}
+
+// What a cancel request needs: where the server is, and the session's key.
+type Key {
+  host: String
+  port: Int
+  pid: Int
+  key: Int
+
+  // A CancelRequest goes on a new connection of its own: 16 bytes, the code
+  // 80877102, and the session's key.
+  fn send_cancel(self) -> ! {
+    let tcp = net.connect_within(self.host, self.port, 2000) catch e {
+      return Unavailable("postgres: {e.message}")
+    }
+
+    tcp.write_bytes(int32(16) + int32(80877102) + int32(self.pid) + int32(self.key))
+
+    // The server closes it once done: waiting for that (a second at most)
+    // means the cancel has reached it when this returns.
+    let _ = tcp.read_bytes_within(1000) catch slow { none }
+    tcp.close()
+  }
+}
