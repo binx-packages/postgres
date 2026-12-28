@@ -409,7 +409,7 @@ PG_VERSION=15 ./test.sh   # another version
 ./test.sh --all           # 14 to 18, one after the other
 ```
 
-`test.sh` starts PostgreSQL in Docker with TLS (the compiler's test certificates in `testdata/`) and one user per login method, plus a standby streaming from it (for `target_session_attrs`) and three databases for shards, runs every test with coverage, then runs [examples/cities.bx](examples/cities.bx). Less than 100% of the package's lines run is a failure.
+`test.sh` starts PostgreSQL in Docker with TLS (the compiler's test certificates in `tests/data/`) and one user per login method, plus a standby streaming from it (for `target_session_attrs`) and three databases for shards, runs every test with coverage, then runs [examples/cities.bx](examples/cities.bx). Less than 100% of the package's lines run is a failure.
 
 The tests cover every login method, wrong passwords, TLS refused and accepted, values, NULLs, every type, server errors and their kinds, transactions and savepoints, prepared statements, COPY both ways, notifications, cancelling and time limits, and a pool shared by 20 processes with connections killed under it. Pretend servers misbehave on purpose: one that can't prove it knows the password, malformed messages, connections dropped halfway, a server that never answers.
 

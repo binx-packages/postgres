@@ -61,13 +61,13 @@ fn rows(c: postgres.Conn, sql: String, params: List[String?]) -> List[postgres.R
 // ------------------------------------------------------------ logging in
 
 fn test_every_login_method() {
-  let ca = "&sslrootcert=testdata/ca.pem"
+  let ca = "&sslrootcert=tests/data/ca.pem"
   assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslmode=disable")), "scram_user tls=false")
   assert_eq(connected(url("md5_user", "md5%20secret", "?sslmode=disable")), "md5_user tls=false")
   assert_eq(connected(url("clear_user", "clear%20secret", "?sslmode=disable")), "clear_user tls=false")
   assert_eq(connected("postgres://trust_user@127.0.0.1:55432/shop?sslmode=disable"), "trust_user tls=false")
   assert_eq(connected(url("tls_only", "tls%20secret", "?sslmode=require{ca}")), "tls_only tls=true")
-  assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslrootcert=testdata/ca.pem")), "scram_user tls=true")
+  assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslrootcert=tests/data/ca.pem")), "scram_user tls=true")
   assert_eq(connected(url("tls_only", "tls%20secret", "?sslmode=verify-full{ca}")), "tls_only tls=true")
   assert_eq(connected("postgresql://trust_user@[::1]:55432/shop?sslmode=disable").starts_with("trust_user") or connected("postgresql://trust_user@[::1]:55432/shop?sslmode=disable").contains("connection refused"), true)
 }
@@ -94,8 +94,8 @@ fn test_certificates_are_checked() {
   // Without the test certificate authority, the server's certificate isn't
   // trusted: prefer doesn't fall back to plain text on a bad certificate.
   assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "")), "postgres: the certificate of \"127.0.0.1\" was refused: it isn't signed by a trusted certificate authority")
-  assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslmode=require&sslrootcert=testdata/stranger-ca.pem")), "postgres: the certificate of \"127.0.0.1\" was refused: it isn't signed by a trusted certificate authority")
-  assert_eq(connected(url("scram_user", "x", "?sslrootcert=testdata/missing.pem")), "postgres: could not read the certificate authorities \"testdata/missing.pem\": no such file")
+  assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslmode=require&sslrootcert=tests/data/stranger-ca.pem")), "postgres: the certificate of \"127.0.0.1\" was refused: it isn't signed by a trusted certificate authority")
+  assert_eq(connected(url("scram_user", "x", "?sslrootcert=tests/data/missing.pem")), "postgres: could not read the certificate authorities \"tests/data/missing.pem\": no such file")
 }
 
 fn test_addresses() {

@@ -291,7 +291,7 @@ fn test_a_stopped_process_doesnt_take_the_pools_connection() -> ! {
 }
 
 fn test_a_stopped_process_doesnt_take_the_pools_tls_connection() -> ! {
-  stopped_after_use("postgres://tls_only:tls%20secret@127.0.0.1:55432/shop?sslmode=require&sslrootcert=testdata/ca.pem")
+  stopped_after_use("postgres://tls_only:tls%20secret@127.0.0.1:55432/shop?sslmode=require&sslrootcert=tests/data/ca.pem")
 }
 
 fn stopped_after_use(address: String) -> ! {
