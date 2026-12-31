@@ -5,6 +5,9 @@
 import connection.addresses.{Place}
 import connection.{opening}
 
+// What require_auth may name: `none` is a server that asks for no password.
+let LOGINS = ["scram-sha-256", "md5", "password", "none"]
+
 // What `connect` understood from the address.
 type Config {
   host: String
@@ -43,6 +46,23 @@ type Config {
   // How many statements a connection remembers, to run the ones that repeat
   // without sending and planning them again. 0: none.
   statement_cache: Int = 256
+
+  // The logins that the server may ask for (libpq's require_auth). Empty: any,
+  // but the password in clear text only over TLS.
+  logins: List[String] = []
+
+  // How many rounds of hashing a server may ask for in a SCRAM login. Fewer make
+  // the password easy to guess for a false server, and more keep us busy for ever.
+  least_rounds: Int = 4_096
+  most_rounds: Int = 10_000_000
+
+  // Whether the server may ask for this login.
+  fn may_ask(self, login: String, encrypted: Bool) -> Bool {
+    if self.logins.len() > 0 {
+      return self.logins.contains(login)
+    }
+    login != "password" or encrypted
+  }
 
   // One setting from the address.
   fn setting(self, key: String, value: String) -> Config! {
@@ -88,6 +108,26 @@ type Config {
       }
       c.balance = value == "random"
 
+    } else if key == "require_auth" {
+      c.logins = []
+      for name in value.split(",") {
+        if not LOGINS.contains(name.trim()) {
+          return Invalid("postgres: require_auth takes {LOGINS.join(", ")}, with commas between them, not \"{value}\"")
+        }
+        c.logins.push(name.trim())
+      }
+
+    } else if key == "least_rounds" or key == "most_rounds" {
+      let n = value.to_int() ?? 0
+      if n < 1 {
+        return Invalid("postgres: {key} must be 1 or more, not \"{value}\"")
+      }
+      if key == "least_rounds" {
+        c.least_rounds = n
+      } else {
+        c.most_rounds = n
+      }
+
     } else if key == "connect_timeout" or key == "statement_timeout" or key == "timeout" or key == "statement_cache" {
       let n = value.to_int() ?? -1
       if n < 0 {
@@ -106,7 +146,7 @@ type Config {
       }
 
     } else {
-      return Invalid("postgres: unknown setting \"{key}\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name, search_path, target_session_attrs, load_balance_hosts, statement_cache)")
+      return Invalid("postgres: unknown setting \"{key}\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name, search_path, target_session_attrs, load_balance_hosts, statement_cache, require_auth, least_rounds, most_rounds)")
     }
 
     c

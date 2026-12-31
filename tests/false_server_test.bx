@@ -1,0 +1,155 @@
+/*
+  False servers: programs that stand where PostgreSQL should be, and want the
+  password, or to be taken for the real one. Ports from 25541.
+*/
+
+import base64
+import connection.wire
+import crypto
+import net
+import postgres
+import time
+
+// ================================================================ helpers
+
+private fn auth(code: Int, rest: Bytes) -> Bytes {
+  wire.message(82, wire.int32(code) + rest)
+}
+
+private fn nothing() -> Bytes {
+  "".to_bytes()
+}
+
+private fn ready() -> Bytes {
+  auth(0, nothing()) + wire.message(90, "I".to_bytes())
+}
+
+private fn offer() -> Bytes {
+  auth(10, wire.cstr("SCRAM-SHA-256") + wire.zero())
+}
+
+/*
+  Answers each message with the next of `steps`, and gives everything it was sent.
+  NONCE in a step becomes the client's.
+*/
+private fn pretend(l: net.Listener, steps: List[Bytes], heard: Channel[Bytes]) {
+  let c = l.accept() ?? panic("nobody came")
+  var all: List[Byte] = []
+  var nonce = ""
+  for step in steps {
+    let got = c.read_within(5_000) ?? ""
+    all.append(got.to_bytes())
+    if got.contains("n,,n=,r=") {
+      nonce = got.slice(got.len() - 24, got.len())
+    }
+    c.write_bytes(filled(step, nonce))
+  }
+  while true {
+    match c.read_within(300) {
+      some(more) -> all.append(more.to_bytes())
+      none -> break
+    }
+  }
+  heard.send(all.to_bytes())
+  c.close()
+}
+
+private fn filled(step: Bytes, nonce: String) -> Bytes {
+  let text = step.to_string() ?? ""
+  if not text.contains("NONCE") {
+    return step
+  }
+  auth(11, text.slice(9, text.len()).replace("NONCE", nonce).to_bytes())
+}
+
+type Outcome {
+  said: String
+  heard: Bytes
+  ms: Int
+}
+
+private fn against(port: Int, settings: String, steps: List[Bytes]) -> Outcome {
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  let heard: Channel[Bytes] = channel(1)
+  spawn pretend(l, steps, heard)
+  let from = time.now_ms()
+  let said = match postgres.connect("postgres://ana:maple-syrup@127.0.0.1:{port}/shop?sslmode=disable{settings}") {
+    ok(c) -> {
+      c.close()
+      "connected"
+    }
+    err(e) -> e.message
+  }
+  let ms = time.now_ms() - from
+  let all = heard.receive_within(5_000).value() ?? nothing()
+  l.close_listener()
+  Outcome(said, all, ms)
+}
+
+private fn told(o: Outcome, word: String) -> Bool {
+  (o.heard.find(word.to_bytes()) ?? -1) >= 0
+}
+
+// ================================================================ the attacks
+
+// It asks for the password as it is, and nothing hides it on the way.
+fn test_the_password_in_clear_text() {
+  let o = against(25541, "", [auth(3, nothing()), ready()])
+  assert(o.said.starts_with("postgres: the server asks for the password in clear text"), o.said)
+  assert(not told(o, "maple-syrup"), "the password was sent")
+
+  // Who says so gets it.
+  let asked = against(25542, "&require_auth=password", [auth(3, nothing()), ready()])
+  assert_eq(asked.said, "connected")
+  assert(told(asked, "maple-syrup"), "the password wasn't sent")
+}
+
+// It doesn't know the password: it leaves its proof out, at every step.
+fn test_a_login_that_ends_without_a_proof() {
+  let why = "postgres: the server ended the login without proving that it knows the password: it may not be the real server"
+  assert_eq(against(25543, "", [offer(), ready()]).said, why)
+  assert_eq(against(25544, "", [offer(), auth(11, "r=NONCEx,s=c2FsdA==,i=4096".to_bytes()), ready()]).said, why)
+}
+
+// Without a challenge, the proof would be made of nothing: anybody can make that one.
+fn test_a_proof_without_a_challenge() {
+  let key = crypto.hmac_sha256(nothing(), "Server Key".to_bytes())
+  let proof = "v={base64.encode(crypto.hmac_sha256(key, nothing()))}".to_bytes()
+  let why = "postgres: the server's SCRAM steps came out of order: it may not be the real server"
+  assert_eq(against(25545, "", [offer(), auth(12, proof) + ready()]).said, why)
+  assert_eq(against(25546, "", [auth(12, proof) + ready()]).said, why)
+  assert_eq(against(25547, "", [auth(11, "r=x,s=c2FsdA==,i=4096".to_bytes())]).said, why)
+
+  // A second challenge would keep us at work again and again.
+  let challenge = auth(11, "r=NONCEx,s=c2FsdA==,i=4096".to_bytes())
+  assert_eq(against(25548, "", [offer(), challenge, challenge]).said, why)
+}
+
+// One round makes the password easy to guess; a billion keep a core busy for ever.
+fn test_the_rounds_have_limits() {
+  for i, rounds in [1, 4_095, 10_000_001, 9_000_000_000_000] {
+    let o = against(25549 + i, "", [offer(), auth(11, "r=NONCEx,s=c2FsdA==,i={rounds}".to_bytes())])
+    assert_eq(o.said, "postgres: the server asks for {rounds} rounds of hashing, and that must be from 4096 to 10000000 (least_rounds and most_rounds change it)")
+    assert(o.ms < 3_000, "{o.ms} ms")
+    assert(not told(o, "p="), "a proof was sent")
+  }
+  let less = against(25553, "&least_rounds=1&most_rounds=5", [offer(), auth(11, "r=NONCEx,s=c2FsdA==,i=1".to_bytes()), auth(12, "v=bm90".to_bytes())])
+  assert(less.said.contains("couldn't prove"), less.said)
+}
+
+// Only the logins that are named.
+fn test_only_these_logins() {
+  let only = "&require_auth=scram-sha-256"
+  assert_eq(against(25554, only, [auth(5, "salt".to_bytes())]).said, "postgres: the server asks for the login md5, and require_auth allows only scram-sha-256")
+  assert_eq(against(25555, only, [ready()]).said, "postgres: the server asks for no password, and require_auth allows only scram-sha-256")
+  assert_eq(against(25556, "&require_auth=md5,%20none", [ready()]).said, "connected")
+}
+
+fn test_settings_that_make_no_sense() {
+  for pair in [["require_auth=gss", "postgres: require_auth takes scram-sha-256, md5, password, none, with commas between them, not \"gss\""], ["least_rounds=0", "postgres: least_rounds must be 1 or more, not \"0\""], ["most_rounds=many", "postgres: most_rounds must be 1 or more, not \"many\""]] {
+    match postgres.connect("postgres://ana@127.0.0.1:1/shop?{pair[0]}") {
+      ok(_) -> panic("connected")
+      err(e) -> assert_eq(e.message, pair[1])
+    }
+  }
+}

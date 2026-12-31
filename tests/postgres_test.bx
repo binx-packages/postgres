@@ -65,8 +65,11 @@ fn test_every_login_method() {
   let ca = "&sslrootcert=tests/data/ca.pem"
   assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslmode=disable")), "scram_user tls=false")
   assert_eq(connected(url("md5_user", "md5%20secret", "?sslmode=disable")), "md5_user tls=false")
-  assert_eq(connected(url("clear_user", "clear%20secret", "?sslmode=disable")), "clear_user tls=false")
+  assert_eq(connected(url("clear_user", "clear%20secret", "?sslmode=disable&require_auth=password")), "clear_user tls=false")
   assert_eq(connected("postgres://trust_user@127.0.0.1:25432/shop?sslmode=disable"), "trust_user tls=false")
+
+  // Over TLS, clear text needs no setting.
+  assert_eq(connected(url("clear_user", "clear%20secret", "?sslrootcert=tests/data/ca.pem")), "clear_user tls=true")
   assert_eq(connected(url("tls_only", "tls%20secret", "?sslmode=require{ca}")), "tls_only tls=true")
   assert_eq(connected(url("scram_user", "p%40ss%3Aw%2Frd%20%C3%A9", "?sslrootcert=tests/data/ca.pem")), "scram_user tls=true")
   assert_eq(connected(url("tls_only", "tls%20secret", "?sslmode=verify-full{ca}")), "tls_only tls=true")
@@ -76,7 +79,7 @@ fn test_every_login_method() {
 fn test_login_failures() {
   assert_eq(connected(url("scram_user", "wrong", "?sslmode=disable")), "postgres: password authentication failed for user \"scram_user\" [28P01]")
   assert_eq(connected(url("md5_user", "wrong", "?sslmode=disable")), "postgres: password authentication failed for user \"md5_user\" [28P01]")
-  assert_eq(connected(url("clear_user", "wrong", "?sslmode=disable")), "postgres: password authentication failed for user \"clear_user\" [28P01]")
+  assert_eq(connected(url("clear_user", "wrong", "?sslmode=disable&require_auth=password")), "postgres: password authentication failed for user \"clear_user\" [28P01]")
   assert_eq(connected("postgres://scram_user@127.0.0.1:25432/shop?sslmode=disable"), "postgres: the server asks scram_user's password, and the address has none (postgres://user:password@...)")
   assert_eq(connected(url("tls_only", "tls%20secret", "?sslmode=disable")), "postgres: pg_hba.conf rejects connection for host \"192.168.65.1\", user \"tls_only\", database \"shop\", no encryption [28000]".replace("192.168.65.1", host_seen()))
   assert_eq(connected("postgres://trust_user@127.0.0.1:25432/nowhere?sslmode=disable"), "postgres: database \"nowhere\" does not exist [3D000]")
@@ -106,7 +109,7 @@ fn test_addresses() {
   assert_eq(connected("postgres://a@localhost:x/shop"), "postgres: the port in the address must be a number from 1 to 65535")
   assert_eq(connected("postgres://a@[::1]:0/shop"), "postgres: the port in the address must be a number from 1 to 65535")
   assert_eq(connected("postgres://a@localhost/shop?sslmode=maybe"), "postgres: sslmode must be disable, prefer or require, not \"maybe\"")
-  assert_eq(connected("postgres://a@localhost/shop?retries=5"), "postgres: unknown setting \"retries\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name, search_path, target_session_attrs, load_balance_hosts, statement_cache)")
+  assert_eq(connected("postgres://a@localhost/shop?retries=5"), "postgres: unknown setting \"retries\" in the address (known: sslmode, sslrootcert, connect_timeout, statement_timeout, timeout, application_name, search_path, target_session_attrs, load_balance_hosts, statement_cache, require_auth, least_rounds, most_rounds)")
   assert_eq(connected("postgres://a@localhost/shop?timeout=soon"), "postgres: timeout must be a whole number, not \"soon\"")
   assert_eq(connected("postgres://a@localhost/shop?connect_timeout=-1"), "postgres: connect_timeout must be a whole number, not \"-1\"")
   assert_eq(connected("postgres://a@localhost/shop?sslmode"), "postgres: sslmode must be disable, prefer or require, not \"\"")
@@ -357,7 +360,7 @@ fn impostor(l: net.Listener) {
       let first = c.read_bytes() ?? nothing()
       // The client's nonce: the last 24 characters of "n,,n=,r=<nonce>".
       let nonce = first.slice(first.len() - 24, first.len()).to_string() ?? ""
-      c.write_bytes(auth(11, "r={nonce}server,s=c2FsdA==,i=1".to_bytes()))
+      c.write_bytes(auth(11, "r={nonce}server,s=c2FsdA==,i=4096".to_bytes()))
       let _ = c.read_bytes()
       c.write_bytes(auth(12, "v=bm90IGEgcHJvb2Y=".to_bytes()))
       let _ = c.read_bytes()

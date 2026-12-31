@@ -43,6 +43,11 @@ extend Link {
     var auth = ""
     var salted = empty()
 
+    // What the server asked for so far, and whether it proved that it knows the
+    // password too, which only SCRAM makes it do.
+    var asked = "none"
+    var proved = false
+
     while true {
       let batch = self.receive(rest, [82, 69], deadline, none) catch e {
         self.shut()
@@ -62,6 +67,13 @@ extend Link {
       // on the way: its version (ParameterStatus, "S") and the key for
       // cancel requests (BackendKeyData, "K").
       if code == 0 {
+        // A false server would leave its proof out, and say that all is well.
+        if asked == "scram-sha-256" and not proved {
+          self.shut()
+          return Unauthorized("postgres: the server ended the login without proving that it knows the password: it may not be the real server")
+        }
+        self.allowed(cfg, asked)?
+
         let ready = self.receive(rest, [90, 69], deadline, none) catch e {
           self.shut()
           return e
@@ -90,16 +102,29 @@ extend Link {
 
       // Every other code asks for the password, in one form or another.
       if code == 3 or code == 5 or code == 10 {
+        asked = match code {
+          3 -> "password"
+          5 -> "md5"
+          _ -> "scram-sha-256"
+        }
+        self.allowed(cfg, asked)?
         if cfg.password == "" {
           self.shut()
           return Unauthorized("postgres: the server asks {cfg.user}'s password, and the address has none (postgres://user:password@...)")
         }
       }
 
+      // The steps of SCRAM come once and in their order: the offer, the challenge,
+      // the proof. A proof without a challenge would be one that anybody can make.
+      if (code == 11 and (first == "" or auth != "")) or (code == 12 and auth == "") {
+        self.shut()
+        return Unauthorized("postgres: the server's SCRAM steps came out of order: it may not be the real server")
+      }
+
       var reply = empty()
 
       if code == 3 {
-        // Clear text, for servers set up that way (inside TLS, hopefully).
+        // Clear text, for servers set up that way: `allowed` keeps it inside TLS.
         reply = cstr(cfg.password)
 
       } else if code == 5 {
@@ -115,6 +140,8 @@ extend Link {
           return Unauthorized("postgres: the server offers no login method BinX knows ({offered.join(", ")})")
         }
 
+        auth = ""
+        proved = false
         first = "n=,r={base64.encode(crypto.random_bytes(18))}"
         let msg = "n,,{first}"
         reply = cstr("SCRAM-SHA-256") + int32(msg.len()) + msg.to_bytes()
@@ -131,6 +158,10 @@ extend Link {
         if not nonce.starts_with(ours) or nonce.len() <= ours.len() or rounds < 1 {
           self.shut()
           return Unauthorized("postgres: the server's SCRAM answer is not valid")
+        }
+        if rounds < cfg.least_rounds or rounds > cfg.most_rounds {
+          self.shut()
+          return Unauthorized("postgres: the server asks for {rounds} rounds of hashing, and that must be from {cfg.least_rounds} to {cfg.most_rounds} (least_rounds and most_rounds change it)")
         }
 
         salted = crypto.pbkdf2_sha256(cfg.password.to_bytes(), salt ?? empty(), rounds, 32)
@@ -153,6 +184,7 @@ extend Link {
           self.shut()
           return Unauthorized("postgres: the server couldn't prove it knows the password: it may not be the real server")
         }
+        proved = true
         continue
 
       } else {
@@ -162,6 +194,25 @@ extend Link {
 
       self.send(message(112, reply), deadline) catch unsent {}
     }
+  }
+}
+
+extend Link {
+  // Closes the connection to a server that asks for a login that isn't allowed.
+  private fn allowed(self, cfg: Config, login: String) -> ! {
+    let encrypted = match self {
+      Secure(_) -> true
+      _ -> false
+    }
+    if cfg.may_ask(login, encrypted) {
+      return
+    }
+    self.shut()
+    if cfg.logins.len() > 0 {
+      let what = login == "none" ? "no password" : "the login {login}"
+      return Forbidden("postgres: the server asks for {what}, and require_auth allows only {cfg.logins.join(", ")}")
+    }
+    Forbidden("postgres: the server asks for the password in clear text, and the connection isn't encrypted: use TLS (sslmode=require), or scram-sha-256 on the server. On a network that nobody else is on, require_auth=password allows it")
   }
 }
 

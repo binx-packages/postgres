@@ -87,13 +87,29 @@ Settings after the `?`:
 | `application_name` | none | The name the server shows for this connection, in `pg_stat_activity`. |
 | `target_session_attrs` | `any` | Which of several servers will do: `any`, `read-write`, `read-only`, `primary`, `standby` or `prefer-standby`. See [several servers](#several-servers-failover-and-standbys). |
 | `load_balance_hosts` | `disable` | `random`: try the servers in a random order, so connections spread over them. |
+| `require_auth` | any safe one | The logins the server may ask for, with commas: `scram-sha-256`, `md5`, `password` (clear text), `none` (no password). See [false servers](#false-servers). |
+| `least_rounds`, `most_rounds` | `4096`, `10000000` | How many rounds of hashing a server may ask for. See [false servers](#false-servers). |
 | `search_path` | none | The schemas table names are looked up in, like `app,public` (sent when connecting, as libpq's `options=-c search_path=...` and pgx's `search_path` do). |
 
 A setting the package doesn't know is refused, with the list of the ones it knows, so a typo is never silently ignored.
 
 **Certificates are always checked**, in every mode: name, dates and authority. With `prefer`, a server that offers TLS with a certificate that fails the check is refused, never silently used without encryption. (`libpq`'s `prefer` doesn't check certificates at all.)
 
-**Logging in** works with every password method PostgreSQL has: `scram-sha-256` (the default since PostgreSQL 14: the password never crosses the network, and the server must prove it knows it too), `md5` (old servers) and `password`, plus `trust`. Kerberos, GSSAPI, SSPI and client certificates aren't supported yet.
+**Logging in** works with every password method PostgreSQL has: `scram-sha-256` (the default since PostgreSQL 14: the password never crosses the network, and the server must prove it knows it too), `md5` (old servers) and `password` (over TLS), plus `trust`. Kerberos, GSSAPI, SSPI and client certificates aren't supported yet.
+
+### False servers
+
+Somebody on the network can answer in the place of your server. These are on from the start, so that such a program gets neither your password nor your trust:
+
+- **The password never travels in clear text** on a connection without TLS: a server that asks for it gets `Forbidden`. If yours is set up with `password` in `pg_hba.conf`, use `sslmode=require`, or better `scram-sha-256` there. On a network that nobody else is on, `require_auth=password` allows it.
+- **With `scram-sha-256`, the server must prove that it knows the password too.** One that ends the login without its proof, or skips a step, is refused.
+- **It may ask for 4,096 to 10,000,000 rounds of hashing.** With only one round, a false server could guess your password from the answer, and with billions it would keep your program busy for ever. If you lowered PostgreSQL's `scram_iterations`, lower `least_rounds` too.
+
+For production, say what you expect, and nothing else is accepted:
+
+```
+postgres://ana:password@db.example.com/shop?sslmode=require&require_auth=scram-sha-256
+```
 
 | Function | Gives |
 |---|---|
