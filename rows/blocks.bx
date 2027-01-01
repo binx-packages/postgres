@@ -91,7 +91,8 @@ type Block {
   private fn text_at(self, spot: Int, column: Int) -> String {
     let v = self.data.slice(spot, spot + self.data.int32_be(spot - 4))
     if not self.cols.binary(column) {
-      return v.to_string() ?? ""
+      // (A database with SQL_ASCII gives the bytes as they were put in.)
+      return v.to_string_lossy()
     }
     binary_text(self.cols.kind(column), v)
   }

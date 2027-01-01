@@ -156,7 +156,7 @@ type Row {
       none -> none
       some(v) -> {
         if self.formats[i] == 0 {
-          return v.to_string() ?? ""
+          return v.to_string_lossy()
         }
         binary_text(self.types[i], v)
       }

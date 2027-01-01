@@ -153,3 +153,67 @@ fn test_settings_that_make_no_sense() {
     }
   }
 }
+
+// ================================================================ bytes that aren't text
+
+// What it answers to one message: Parse, Bind, Describe (a statement or its portal),
+// Execute and Sync.
+private fn answer(asked: Bytes, old: Bytes) -> Bytes {
+  let column = wire.int16(1) + wire.cstr("a") + wire.int32(0) + wire.int16(0) + wire.int32(25) + wire.int16(-1) + wire.int32(-1) + wire.int16(0)
+  let two = wire.message(68, wire.int16(1) + wire.int32(2) + "ok".to_bytes()) + wire.message(68, wire.int16(1) + wire.int32(4) + old)
+  match asked.byte(0) {
+    80 -> wire.message(49, nothing())
+    66 -> wire.message(50, nothing())
+    68 -> asked.byte(5) == 83 ? wire.message(116, wire.int16(0)) + wire.message(84, column) : wire.message(84, column)
+    69 -> two + wire.message(67, wire.cstr("SELECT 2"))
+    83 -> ready()
+    _ -> nothing()
+  }
+}
+
+// A server with SQL_ASCII, which gives texts as they were put in: two rows, "ok" and "café"
+// of an old program (the é is one byte, E9). It answers each kind of message as it comes.
+private fn old_server(l: net.Listener) {
+  let c = l.accept() ?? panic("nobody came")
+  let old = "caf".to_bytes() + (Bytes.from_list([0xE9]) ?? nothing())
+  var all = nothing()
+  var greeted = false
+  while true {
+    match c.read_bytes_within(5_000) {
+      ok(some(more)) -> all = all + more
+      _ -> break
+    }
+    if not greeted {
+      greeted = true
+      all = nothing()
+      c.write_bytes(auth(0, nothing()) + ready())
+      continue
+    }
+    while all.len() >= 5 and all.len() > all.int32_be(1) {
+      let end = all.int32_be(1) + 1
+      c.write_bytes(answer(all.slice(0, end), old))
+      all = all.slice(end, all.len())
+    }
+  }
+  c.close()
+}
+
+type Word {
+  a: String
+}
+
+// A cell that isn't UTF-8 shows what can be shown: it came as "", as if nothing was there.
+fn test_a_cell_that_is_not_text() -> ! {
+  let l = net.listen(0) ?? panic("no port")
+  let _server = spawn old_server(l)
+  let db = postgres.connect("postgres://ana:maple-syrup@127.0.0.1:{l.port}/shop?sslmode=disable")?
+  var seen: List[String] = []
+  for row in db.query("select a from t", []) {
+    seen.push(row.string("a") ?? "NULL")
+  }
+  assert_eq(seen, ["ok", "caf�"])
+  let words: List[Word] = db.query("select a from t", [])
+  assert_eq(words[1].a, "caf�")
+  db.close()
+  l.close_listener()
+}

@@ -30,7 +30,7 @@ type Columns {
 
   fn name(self, i: Int) -> String {
     let at = self.data.int32_be(12 * i + 8)
-    self.data.slice(at, at + self.data.uint16_be(12 * i + 6)).to_string() ?? ""
+    self.data.slice(at, at + self.data.uint16_be(12 * i + 6)).to_string_lossy()
   }
 
   fn names(self) -> List[String] {

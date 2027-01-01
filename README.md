@@ -166,6 +166,8 @@ Two helpers write the values that aren't plain text:
 
 Each gives `none` for NULL. Asking for a column the row doesn't have, or reading `"abc"` as an Int, is a bug in the program, so it stops with what went wrong: `postgres: no column "nmae" in this row (its columns: id, name)`. The same goes for a date BinX can't hold (before 1677 or after 2262): read those with `row.string`.
 
+A database whose encoding is `SQL_ASCII` keeps texts as old programs wrote them. What isn't UTF-8 in such a cell is shown as `�`; `row.bytes("note")` gives the bytes as they are.
+
 ## Transactions
 
 `db.transaction` runs a function inside a transaction. It commits if the function succeeds, and rolls back if it fails, passing the failure up unchanged. A transaction written this way can't be left open by mistake.

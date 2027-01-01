@@ -154,7 +154,7 @@ extend Conn {
           copying = true
 
         } else if m.kind == 100 {
-          pieces.send(m.body.to_string() ?? "")
+          pieces.send(m.body.to_string_lossy())
 
         } else if m.kind == 67 {
           // CommandComplete: "COPY 3".
