@@ -27,8 +27,12 @@ extend Conn {
 
   // Borrows a connection for `db`'s work: it reports to `db`'s tracer.
   fn borrow_for(self, box: Channel[Ask]) -> Conn! {
-    var c = borrow(box)?
+    // The pool's own limit, or this call's when that is shorter: it counts from here.
+    let own = self.cfg.pool_timeout
+    let call = self.cfg.timeout
+    var c = borrow(box, if call > 0 and (own == 0 or call < own) { call } else { own })?
     c.tracer = self.tracer
+    c.cfg.timeout = self.cfg.timeout
     c
   }
 

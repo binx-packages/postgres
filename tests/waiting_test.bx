@@ -1,0 +1,321 @@
+/*
+  Who waits for a connection of a pool: for how long, and what happens when the moment is
+  a bad one. The false servers here answer as PostgreSQL does, and as late as asked.
+*/
+
+import net
+import postgres
+import process
+import shared
+import time
+import connection.{wire}
+
+fn real() -> String {
+  "postgres://scram_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:25432/shop?sslmode=disable"
+}
+
+// ================================================================ a false server
+
+// What a false server does, and what it saw.
+type Plan {
+  // The first connection opens at once, the others after this many milliseconds.
+  slow: Int = 0
+  // It commits, and the connection breaks before its answer.
+  cut: Bool = false
+  // How many connections it was asked for, how many were being opened at once at
+  // most, and how many commits came.
+  asked: shared.Number
+  opening: shared.Number
+  most: shared.Number
+  commits: shared.Number
+}
+
+fn plan(slow: Int, cut: Bool) -> Plan {
+  Plan(slow, cut, shared.number(0), shared.number(0), shared.number(0), shared.number(0))
+}
+
+fn serve(l: net.Listener, p: Plan) {
+  while true {
+    match l.accept() {
+      some(c) -> spawn talk(c, p)
+      none -> return
+    }
+  }
+}
+
+// One connection: the login, and then an answer to each message.
+fn talk(c: net.Conn, p: Plan) {
+  let _ = c.read_bytes()
+  if p.asked.add(1) > 1 and p.slow > 0 {
+    let now = p.opening.add(1)
+    if now > p.most.get() {
+      p.most.set(now)
+    }
+    time.sleep(p.slow)
+    p.opening.add(-1)
+  }
+  let _ = c.write_bytes(wire.message(82, wire.int32(0)) + wire.message(90, "I".to_bytes()))
+
+  var state = "I"
+  var buf = "".to_bytes()
+  while true {
+    buf = buf + (c.read_bytes() ?? return_nothing())
+    if buf.len() == 0 {
+      c.close()
+      return
+    }
+    while buf.len() >= 5 and buf.len() > buf.int32_be(1) {
+      let kind = buf.byte(0)
+      let size = buf.int32_be(1) + 1
+      let said = (buf.slice(5, size).to_string() ?? "").lower()
+      buf = buf.slice(size, buf.len())
+      if said.contains("begin") {
+        state = "T"
+      }
+      if said.contains("commit") or said.contains("rollback") {
+        state = "I"
+      }
+      if said.contains("commit") {
+        p.commits.add(1)
+        if p.cut {
+          c.close()
+          return
+        }
+      }
+      let done = wire.message(67, "SET\0".to_bytes())
+      let ready = wire.message(90, state.to_bytes())
+      // Q, P, B, D, E, S.
+      let _ = match kind {
+        81 -> c.write_bytes(done + ready)
+        80 -> c.write_bytes(wire.message(49, "".to_bytes()))
+        66 -> c.write_bytes(wire.message(50, "".to_bytes()))
+        68 -> c.write_bytes(wire.message(110, "".to_bytes()))
+        69 -> c.write_bytes(done)
+        83 -> c.write_bytes(ready)
+        _ -> true
+      }
+    }
+  }
+}
+
+private fn return_nothing() -> Bytes {
+  "".to_bytes()
+}
+
+// A pool on a false server of its own.
+fn pool_on(p: Plan, size: Int, settings: String) -> postgres.Conn! {
+  let l = net.listen(0) ?? panic("no free port")
+  spawn serve(l, p)
+  postgres.pool("postgres://ana@127.0.0.1:{l.port}/shop?sslmode=disable{settings}", size)
+}
+
+// Keeps a connection for `ms`.
+fn hold(db: postgres.Conn, ms: Int) {
+  let one = db.acquire() catch e { panic(e.message) }
+  time.sleep(ms)
+  one.close()
+}
+
+// ================================================================ for how long
+
+// Nobody waited with a limit: a connection that never came back held everybody, for ever.
+fn test_who_waits_has_a_time_limit() -> ! {
+  let db = postgres.pool(real() + "&pool_timeout=200", 1)
+  let held = db.acquire()
+
+  let start = time.now_ms()
+  match db.exec("select 1", []) {
+    ok(_) -> assert(false, "it ran on a connection that somebody has")
+    err(e) -> {
+      assert_eq(e.message, "postgres: no connection of the pool was free in time (pool_timeout). In a transaction, use `tx`: `db` asks for another connection")
+      assert_eq(e.fields["timeout"] ?? "", "yes")
+    }
+  }
+  let took = time.now_ms() - start
+  assert(took >= 190 and took < 3_000, "{took} ms")
+
+  // A call with a shorter limit of its own waits no longer than that.
+  let quick = time.now_ms()
+  let late: Int! = db.with_timeout(50).exec("select 1", [])
+  match late {
+    ok(_) -> assert(false, "it ran")
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+  assert(time.now_ms() - quick < 190, "it waited for the pool's limit")
+
+  held.close()
+  assert_eq(db.one("select 7 as n", []).int("n") ?? 0, 7)
+  db.close()
+}
+
+// Without a limit, on purpose.
+fn test_a_pool_without_a_limit() -> ! {
+  let db = postgres.pool(real() + "&pool_timeout=0", 1)
+  spawn hold(db, 400)
+  time.sleep(100)
+  assert_eq(db.one("select 7 as n", []).int("n") ?? 0, 7)
+  db.close()
+}
+
+// The limit of a call counts on a connection that the pool lends, too.
+fn test_a_calls_limit_holds_on_a_pool() -> ! {
+  let db = postgres.pool(real(), 1)
+  let start = time.now_ms()
+  match db.with_timeout(200).exec("select pg_sleep(3)", []) {
+    ok(_) -> assert(false, "it slept for 3 seconds")
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+  assert(time.now_ms() - start < 2_500, "it took {time.now_ms() - start} ms")
+  assert_eq(db.one("select 7 as n", []).int("n") ?? 0, 7)
+  db.close()
+}
+
+// ================================================================ bad moments
+
+fn use_one(db: postgres.Conn, inside: shared.Number, worst: shared.Number, got: shared.Number, ms: Int) {
+  let one = db.acquire() catch _ {
+    return
+  }
+  got.add(1)
+  let now = inside.add(1)
+  if now > worst.get() {
+    worst.set(now)
+  }
+  time.sleep(ms)
+  inside.add(-1)
+  one.close()
+}
+
+// Somebody's time is up at the very moment the connection comes back, and another asks.
+fn test_the_time_ends_as_the_connection_comes() -> ! {
+  let p = plan(0, false)
+  let db = pool_on(p, 1, "&pool_timeout=40")
+  let inside = shared.number(0)
+  let worst = shared.number(0)
+  let got = shared.number(0)
+  for _ in 0..20 {
+    let a = spawn use_one(db, inside, worst, got, 40)
+    let b = spawn use_one(db, inside, worst, got, 1)
+    time.sleep(40)
+    let c = spawn use_one(db, inside, worst, got, 1)
+    a.wait()
+    b.wait()
+    c.wait()
+  }
+  assert_eq(worst.get(), 1)
+  assert_eq(inside.get(), 0)
+
+  // It was never lost: the next one gets it, the same one as at the start.
+  let before = got.get()
+  let last = spawn use_one(db, inside, worst, got, 1)
+  last.wait()
+  assert_eq(got.get(), before + 1)
+  assert_eq(p.asked.get(), 1)
+  db.close()
+}
+
+fn ask(db: postgres.Conn, served: Channel[Int], start: Int) {
+  let one = db.acquire() catch _ {
+    served.send(-1)
+    return
+  }
+  served.send(time.now_ms() - start)
+  one.close()
+}
+
+// The pool's process opened connections itself: while the database was slow to take one
+// more, nobody got the connections that came back.
+fn test_a_slow_new_connection_holds_nobody_up() -> ! {
+  let p = plan(2_500, false)
+  let db = pool_on(p, 4, "")
+  let start = time.now_ms()
+  let holder = spawn hold(db, 200)
+  time.sleep(50)
+  let served: Channel[Int] = channel()
+  for _ in 0..100 {
+    spawn ask(db, served, start)
+  }
+  var slowest = 0
+  for _ in 0..100 {
+    let took = served.receive() ?? -1
+    assert(took >= 0, "one was refused")
+    if took > slowest {
+      slowest = took
+    }
+  }
+  assert(slowest < 2_000, "the last one waited {slowest} ms")
+  holder.wait()
+
+  // A hundred waited, and the database was asked for three more, never for a hundred.
+  assert(p.asked.get() <= 4, "{p.asked.get()} connections")
+  assert(p.most.get() <= 3, "{p.most.get()} at once")
+  db.close()
+}
+
+// Closed while a connection is being opened: that one is closed as it comes.
+fn test_closed_while_one_is_being_opened() -> ! {
+  let p = plan(300, false)
+  let db = pool_on(p, 2, "")
+  let held = db.acquire()
+  let served: Channel[Int] = channel()
+  spawn ask(db, served, time.now_ms())
+  time.sleep(100)
+  db.close()
+  assert_eq(served.receive() ?? 0, -1)
+  time.sleep(400)
+  held.close()
+  assert_eq(p.asked.get(), 2)
+}
+
+// ================================================================ what the one before left
+
+fn leave_it_open(db: postgres.Conn, ready: Channel[Bool]) {
+  let one = db.acquire() catch e { panic(e.message) }
+  let _ = one.run("begin; insert into left_open values (1)") catch e { panic(e.message) }
+  ready.send(true)
+  time.sleep(60_000)
+}
+
+// A process is stopped in the middle of its transaction: the next one with the pool's
+// only connection sees nothing of it, and isn't inside it.
+fn test_a_transaction_goes_with_its_process() -> ! {
+  let db = postgres.pool(real(), 1)
+  db.run("drop table if exists left_open; create table left_open (n int)")
+  let ready: Channel[Bool] = channel()
+  let p = spawn leave_it_open(db, ready)
+  let _ = ready.receive()
+  p.stop()
+  p.wait()
+  let one = db.acquire()
+  assert_eq(one.status(), postgres.Idle)
+  assert_eq(one.one("select count(*) as n from left_open", []).int("n") ?? -1, 0)
+  one.close()
+  db.run("drop table left_open")
+  db.close()
+}
+
+// The network breaks after the server saved everything, and before it could say so: the
+// caller hears that it isn't known, the work isn't done twice, and the connection is gone.
+fn test_an_answer_to_commit_that_never_comes() -> ! {
+  let p = plan(0, true)
+  let db = pool_on(p, 1, "")
+  let out: ! = db.transaction(fn(tx) -> ! {
+    tx.run("insert into orders values (1)")
+  })
+  match out {
+    ok -> assert(false, "nobody said that it was saved")
+    err(e) -> assert_eq(e.fields["broken"] ?? "", "yes")
+  }
+  assert_eq(p.commits.get(), 1)
+  db.run("set a = 1")
+  assert_eq(p.asked.get(), 2)
+  db.close()
+}
+
+// Connecting has a limit of 30 seconds by itself; 0 takes it away.
+fn test_connecting_without_a_limit_when_nobody_listens() {
+  match postgres.connect("postgres://ana@127.0.0.1:1/shop?connect_timeout=0") {
+    ok(_) -> assert(false, "somebody listens on port 1")
+    err(e) -> assert(e.message.contains("could not connect to 127.0.0.1:1"), e.message)
+  }
+}

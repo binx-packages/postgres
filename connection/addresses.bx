@@ -18,7 +18,7 @@ fn parse_url(url: String) -> Config! {
     return Invalid("postgres: the address must start with postgres://, like postgres://user:password@localhost:5432/shop")
   }
 
-  var cfg = Config("localhost", 5432, "", "", "", "prefer", "", "binx", 0, 0, 0, "", [], "any", false)
+  var cfg = Config("localhost", 5432, "", "", "", "prefer", "", "binx", 30_000, 0, 0, "", [], "any", false)
 
   // The settings, after `?`.
   match rest.find("?") {
